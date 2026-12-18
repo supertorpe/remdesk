@@ -771,6 +771,9 @@ both() { { grep -F "$1" "$MOCK_LOG" || true; } | grep -cF "$2" || true; }
 # reconnect path says reconnecting instead of starting.
 : > "$MOCK_LOG"
 ( cd "$TMP" && ./remdesk user@host ) >"$TMP/out28" 2>"$TMP/err28" || { echo "28 run failed"; cat "$TMP/err28"; fail=1; }
+# The launch path announces on stderr only; stdout stays empty (the
+# SESSION/STATUS/list stdout contracts belong to those subcommands alone).
+[[ ! -s $TMP/out28 ]] || { echo "28 launch wrote to stdout: $(cat "$TMP/out28")" >&2; fail=1; }
 prev=0
 for p in 'connecting to user@host...' 'checking remote host...' \
          'uploading remdesk-server to user@host' 'starting session...' \
@@ -785,6 +788,7 @@ done
 export MOCK_PERSIST=true
 : > "$MOCK_LOG"
 ( cd "$TMP" && ./remdesk --session abc123 user@host ) >"$TMP/out28b" 2>"$TMP/err28b" || true
+[[ ! -s $TMP/out28b ]] || { echo "28 reconnect wrote to stdout: $(cat "$TMP/out28b")" >&2; fail=1; }
 unset MOCK_PERSIST
 grep -q 'remdesk: reconnecting to session abc123...' "$TMP/err28b" \
   || { echo "28 reconnect phase missing" >&2; fail=1; }
