@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
@@ -78,5 +79,30 @@ func TestEnsureMissingArch(t *testing.T) {
 	// building with GOARCH=ppc64le in the Makefile's cross-build smoke test.
 	if !AvailableForTest() {
 		t.Fatal("host architecture unexpectedly unavailable")
+	}
+}
+
+func TestEnsurePathsIncludeSt(t *testing.T) {
+	// Guarded like TestEnsureMissingArch: the embedded archives exist for the
+	// host arch only.
+	if !AvailableForTest() {
+		t.Fatal("host architecture unexpectedly unavailable")
+	}
+	paths, err := Ensure()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(paths.St)
+	if err != nil {
+		t.Fatalf("Paths.St %q: %v", paths.St, err)
+	}
+	if fi.IsDir() || fi.Mode()&0111 == 0 {
+		t.Fatalf("Paths.St %q is not an executable file (mode %v)", paths.St, fi.Mode())
+	}
+	if !strings.Contains(paths.BinPath, filepath.Dir(paths.St)) {
+		t.Fatalf("BinPath %q does not include st's bin dir", paths.BinPath)
+	}
+	if !filepath.IsAbs(paths.St) {
+		t.Fatalf("Paths.St %q is not absolute; the supervisor execs it with a PATH that lacks BinPath", paths.St)
 	}
 }

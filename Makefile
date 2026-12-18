@@ -95,21 +95,26 @@ clean:
 
 .PHONY: runtime runtime-check assets
 
-# Build the musl-free, statically linked JWM for both supported architectures.
-# arm64 needs a native arm64 runner or binfmt/QEMU on amd64 hosts:
+# Build the musl-free, statically linked JWM and st for both supported
+# architectures. arm64 needs a native arm64 runner or binfmt/QEMU on amd64
+# hosts:
 #   docker run --rm --privileged tonistiigi/binfmt --install arm64
 runtime:
 	mkdir -p $(RUNTIME_DIR)
 	@for arch in amd64 arm64; do \
-	  out=$$(mktemp -d); \
-	  docker buildx build --platform linux/$$arch --output type=local,dest=$$out \
-	    -f Dockerfile.jwm . || exit 1; \
-	  docker run --rm -v $$out:/in -v $(CURDIR):/src -w /in alpine:3.22 \
-	    sh -c 'apk add -q zstd tar && tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - bin | zstd -19 -T0 > /src/server/internal/runtime/jwm-linux-'$$arch'.tar.zst' || exit 1; \
-	  rm -rf $$out; \
+	  for dockerfile in jwm st; do \
+	    out=$$(mktemp -d); \
+	    docker buildx build --platform linux/$$arch --output type=local,dest=$$out \
+	      -f Dockerfile.$$dockerfile . || exit 1; \
+	    docker run --rm -v $$out:/in -v $(CURDIR):/src -w /in alpine:3.22 \
+	      sh -c 'apk add -q zstd tar && tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - bin | zstd -19 -T0 > /src/server/internal/runtime/'$$dockerfile'-linux-'$$arch'.tar.zst' || exit 1; \
+	    rm -rf $$out; \
+	  done; \
 	done
 
-# Verify the host-architecture archive contains a static bin/jwm under 6 MiB.
+# Verify the host-architecture archives contain static binaries within the
+# size caps: jwm (archive < 6 MiB) and st (stripped binary <= 4 MiB,
+# archive < 2 MiB).
 runtime-check:
 	@arch=$$(uname -m | sed -e 's/^x86_64$$/amd64/' -e 's/^aarch64$$/arm64/'); \
 	  out=$$(mktemp -d); \
@@ -117,9 +122,16 @@ runtime-check:
 	  chmod +x $$out/jwm; \
 	  file $$out/jwm | grep -q 'statically linked' || { echo "jwm is not static"; exit 1; }; \
 	  sz=$$(wc -c < $(RUNTIME_DIR)/jwm-linux-$$arch.tar.zst); \
-	  test $$sz -lt 6291456 || { echo "archive too large: $$sz"; exit 1; }; \
+	  test $$sz -lt 6291456 || { echo "jwm archive too large: $$sz"; exit 1; }; \
+	  tar --zstd -xOf $(RUNTIME_DIR)/st-linux-$$arch.tar.zst bin/st > $$out/st; \
+	  chmod +x $$out/st; \
+	  file $$out/st | grep -q 'statically linked' || { echo "st is not static"; exit 1; }; \
+	  bsz=$$(wc -c < $$out/st); \
+	  test $$bsz -le 4194304 || { echo "st binary too large: $$bsz"; exit 1; }; \
+	  sz=$$(wc -c < $(RUNTIME_DIR)/st-linux-$$arch.tar.zst); \
+	  test $$sz -lt 2097152 || { echo "st archive too large: $$sz"; exit 1; }; \
 	  rm -rf $$out; \
-	  echo "jwm-linux-$$arch.tar.zst OK ($$sz bytes)"
+	  echo "runtime archives OK ($$arch)"
 
 # Vendor noVNC's ES-module assets; no npm build step is needed at v1.7.0.
 assets:

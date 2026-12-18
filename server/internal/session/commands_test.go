@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -33,6 +34,37 @@ func TestStartPrintsSessionLineAndRecordsPersist(t *testing.T) {
 	}
 	if bytes.Contains(out, []byte("SESSION")) {
 		t.Fatalf("Start printed SESSION on failure: %q", out)
+	}
+}
+
+func TestResolveInitialApp(t *testing.T) {
+	paths := runtime.Paths{St: "/cache/runtime/digest/bin/st"}
+	cases := []struct {
+		name string
+		app  []string
+		want []string
+	}{
+		{"default is the embedded st with a bigger font", nil,
+			[]string{"/cache/runtime/digest/bin/st", "-f",
+				"Liberation Mono:pixelsize=16:antialias=true:autohint=true"}},
+		{"explicit app passes through verbatim", []string{"alacritty"}, []string{"alacritty"}},
+		{"explicit app keeps flags and args", []string{"qterminal", "--flag", "x y"}, []string{"qterminal", "--flag", "x y"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveInitialApp(config.StartConfig{App: tc.app}, paths)
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("resolveInitialApp(%v) = %v, want %v", tc.app, got, tc.want)
+			}
+		})
+	}
+	// The result must not alias the caller's slice: Start persists it and the
+	// supervisor execs it later.
+	app := []string{"alacritty"}
+	got := resolveInitialApp(config.StartConfig{App: app}, paths)
+	got[0] = "mutated"
+	if app[0] != "alacritty" {
+		t.Fatal("resolveInitialApp aliased the caller's slice")
 	}
 }
 
@@ -204,6 +236,60 @@ func TestWaitSupervisorSurfacesBootFailure(t *testing.T) {
 	}
 	if elapsed := time.Since(started); elapsed > 3*time.Second {
 		t.Fatalf("waited %s instead of failing fast on the boot failure", elapsed)
+	}
+}
+
+// Safety net F3 (fast-failure variant, client side): a boot failure that
+// completes in less time than the ready-poll interval must still surface to
+// waitSupervisor as the real cause. The supervisor's post-failure hold
+// (TestBootFailureHoldsControlSocketForClient) guarantees at least one poll
+// lands on the Failed response; without it the socket and metadata can
+// vanish between polls and the client burns its whole budget on a generic
+// timeout — the exact "timed out waiting for session supervisor" report that
+// hid a missing xterm on a real host.
+func TestWaitSupervisorSurfacesFastBootFailure(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("REMDSK_STATE_DIR", root)
+	bin := t.TempDir()
+	xsock := filepath.Join(root, "X11-unix")
+	if err := os.MkdirAll(xsock, 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	oldX, oldWait, oldStart, oldServe := xSocketDir, waitReady, startProc, serveHTTP
+	t.Cleanup(func() { xSocketDir, waitReady, startProc, serveHTTP = oldX, oldWait, oldStart, oldServe })
+	xSocketDir = xsock
+	waitReady = func(*state.Session, time.Duration) error { return nil }
+	startProc = proc.Start
+	serveHTTP = func(string, http.Handler) (func() error, error) {
+		return nil, errors.New("bind: address already in use")
+	}
+
+	s := &state.Session{ID: "fastfail", Display: 101, VNCPort: 15900, HTTPPort: 16080,
+		Workdir: root, Resolution: "800x600", SupervisorPID: os.Getpid()}
+	paths := runtime.Paths{Xvnc: filepath.Join(bin, "Xvnc"), JWM: filepath.Join(bin, "jwm"),
+		BinPath: bin, XKBDir: filepath.Join(bin, "xkb")}
+	finished := make(chan struct{})
+	go func() { _ = runSupervisor(s, paths, io.Discard); close(finished) }()
+	t.Cleanup(func() {
+		_, _ = Call(s.ID, Request{Command: "stop"})
+		select {
+		case <-finished:
+		case <-time.After(10 * time.Second):
+			t.Error("supervisor did not exit")
+		}
+	})
+
+	started := time.Now()
+	_, err := waitSupervisor(s.ID, 5*time.Second)
+	if err == nil {
+		t.Fatal("waitSupervisor returned nil despite a failed boot")
+	}
+	if !strings.Contains(err.Error(), "bind: address already in use") {
+		t.Fatalf("error = %v; want the real boot cause, not a generic timeout", err)
+	}
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("waited %s; a fast boot failure must surface within the first polls", elapsed)
 	}
 }
 

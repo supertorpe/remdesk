@@ -115,6 +115,11 @@ type supervisor struct {
 	// socket reachability.
 	booted  bool
 	bootErr error
+	// bootAck receives a signal the first time the ready handler serves a
+	// boot failure to a client, so the post-failure hold can release as soon
+	// as the cause has been observed. Buffered (size 1); sends are
+	// non-blocking.
+	bootAck chan struct{}
 }
 
 func runSupervisor(s *state.Session, paths runtime.Paths, log io.Writer) error {
@@ -135,7 +140,8 @@ func runSupervisor(s *state.Session, paths runtime.Paths, log io.Writer) error {
 	if err := state.HardenRuntime(state.SocketPath(s.ID)); err != nil {
 		return fmt.Errorf("harden control socket: %w", err)
 	}
-	r := &supervisor{s: s, paths: paths, log: log, ln: ln, stopReq: make(chan struct{})}
+	r := &supervisor{s: s, paths: paths, log: log, ln: ln, stopReq: make(chan struct{}),
+		bootAck: make(chan struct{}, 1)}
 
 	if err := state.Save(s); err != nil {
 		return err
@@ -149,6 +155,7 @@ func runSupervisor(s *state.Session, paths runtime.Paths, log io.Writer) error {
 
 	if err := r.boot(); err != nil {
 		r.markBootFailed(err)
+		r.holdForFailureReport()
 		return err
 	}
 	return r.monitor()
@@ -192,7 +199,7 @@ func (r *supervisor) boot() error {
 		return err
 	}
 
-	wmConfig, err := ensureWMConfig(s)
+	wmConfig, err := ensureWMConfig(s, r.paths)
 	if err != nil {
 		return err
 	}
@@ -234,6 +241,33 @@ func (r *supervisor) markBootFailed(err error) {
 	r.mu.Unlock()
 }
 
+// bootFailureHold is how long a failed supervisor keeps serving the control
+// socket after a boot failure, waiting for the client to observe it. The
+// client polls ready every 100ms; the hold guarantees its next poll lands
+// inside the serving window even when boot fails in a fraction of a second.
+// It only delays cleanup when no client ever comes — an explicit stop also
+// releases the hold — so the cost of a generous value is just a late exit
+// for supervisors nobody is watching.
+const bootFailureHold = 3 * time.Second
+
+// holdForFailureReport keeps the control socket open after a boot failure so
+// the client's ready poll can deliver the real cause. Without it, teardown
+// (children stopped, metadata removed, socket closed) can finish between two
+// client polls: the client then finds no socket and no metadata to fail fast
+// on, and a reportable boot failure surfaces as a generic budget timeout —
+// exactly how a missing xterm on a real host went unreported. Returns as soon
+// as the client has seen the failure (ready served Failed), asks to stop, or
+// the hold expires; the deferred teardown then removes the session.
+func (r *supervisor) holdForFailureReport() {
+	timer := time.NewTimer(bootFailureHold)
+	defer timer.Stop()
+	select {
+	case <-r.bootAck:
+	case <-r.stopReq:
+	case <-timer.C:
+	}
+}
+
 // recordChild persists a verified child identity so stale pruning can kill it
 // even if the supervisor itself dies without running teardown.
 func (r *supervisor) recordChild(m *proc.Managed) error {
@@ -267,21 +301,62 @@ func baseEnv(paths runtime.Paths, display int) []string {
 	return out
 }
 
-func ensureWMConfig(s *state.Session) (string, error) {
+// shellSpecials are the characters that force single-quoting in a POSIX
+// shell command line: whitespace, the quoting characters, and the
+// metacharacters sh gives special meaning to.
+const shellSpecials = " \t\n\"'\\$&|;<>()[]{}*?#~!^`>"
+
+// shellQuote renders argv as one /bin/sh command line: each argument is
+// single-quoted unless it contains only unreserved characters. JWM runs menu
+// commands through sh -c, so this is what keeps arguments with spaces (the
+// st font pattern) intact.
+func shellQuote(argv []string) string {
+	parts := make([]string, len(argv))
+	for i, a := range argv {
+		switch {
+		case a == "":
+			parts[i] = "''"
+		case !strings.ContainsAny(a, shellSpecials):
+			parts[i] = a
+		default:
+			parts[i] = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+func ensureWMConfig(s *state.Session, paths runtime.Paths) (string, error) {
 	userConf := filepath.Join(os.Getenv("HOME"), ".jwmrc")
 	if _, err := os.Stat(userConf); err == nil {
 		return userConf, nil
 	}
-	// The JWM menu entry renders the same argv Start uses as the default
-	// app — one source, two representations (F12).
+	// The menu entry renders the same terminal the session boots with (F12).
+	// JWM runs menu commands through /bin/sh -c (command.c RunCommand), so
+	// arguments are shell-quoted. The embedded st renders as its bare name —
+	// JWM resolves it through its own PATH, which includes the runtime
+	// BinPath — and its -f font argument carries a space. Explicit apps
+	// render their full argv, quoted the same way.
+	term := shellQuote(s.InitialApp)
+	maximize := ""
+	if len(s.InitialApp) > 0 && s.InitialApp[0] == paths.St {
+		term = shellQuote(append([]string{"st"}, s.InitialApp[1:]...))
+		// JWM matches Group <Name> against the WM_CLASS instance name, which
+		// st sets to its termname, so the boot window and any window opened
+		// from the menu start maximized instead of at st's default grid.
+		maximize = `  <Group>
+    <Name>st-256color</Name>
+    <Option>maximized</Option>
+  </Group>
+`
+	}
 	body := fmt.Sprintf(`<JWM>
   <RootMenu onroot="1" height="24">
     <Program label="Terminal">%s</Program>
     <Restart label="Restart JWM"/>
     <Exit label="Exit JWM" confirm="false"/>
   </RootMenu>
-</JWM>
-`, strings.Join(defaultTerminal, " "))
+%s</JWM>
+`, term, maximize)
 	path := state.ConfigPath(s.ID)
 	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
 		return "", err
@@ -298,6 +373,11 @@ func (r *supervisor) handle(req Request) Response {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		if r.bootErr != nil {
+			// Release the post-failure hold: the client has now seen the cause.
+			select {
+			case r.bootAck <- struct{}{}:
+			default:
+			}
 			return Response{Failed: true, Error: fmt.Sprintf("session boot failed: %v", r.bootErr)}
 		}
 		if !r.booted {

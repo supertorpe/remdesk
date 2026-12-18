@@ -9,7 +9,7 @@ either machine beyond a browser locally and SSH access remotely.
 `remdesk` is a local Bash launcher. It detects the remote CPU architecture,
 uploads the matching `remdesk-server` binary over SCP if needed, asks the server
 to start a session over SSH, forwards one loopback HTTP port, and opens noVNC in
-your browser. The Go binary embeds a static Xvnc, JWM, and noVNC; it unpacks the
+your browser. The Go binary embeds a static Xvnc, JWM, st, and noVNC; it unpacks the
 runtime on first use into `$XDG_CACHE_HOME/remdesk/runtime/` and runs everything
 as your SSH user. Remote HTTP/VNC listeners are bound to `127.0.0.1` only.
 
@@ -109,7 +109,7 @@ Bash, OpenSSH client, SCP, `sha256sum`, and `xdg-open`, `gio`, or `open`.
 A Go toolchain is not required locally; Docker is used only at build time:
 
     make image
-    make runtime          # static JWM archives for amd64 and arm64
+    make runtime          # static JWM and st archives for amd64 and arm64
     make assets           # vendor noVNC v1.7.0
     make build            # dist/remdesk-server-linux-amd64 and -arm64
     make test

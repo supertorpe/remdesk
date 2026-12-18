@@ -26,10 +26,17 @@ var jwmAMD64 []byte
 //go:embed jwm-linux-arm64.tar.zst
 var jwmARM64 []byte
 
+//go:embed st-linux-amd64.tar.zst
+var stAMD64 []byte
+
+//go:embed st-linux-arm64.tar.zst
+var stARM64 []byte
+
 type Paths struct {
 	Xvnc    string
 	XKBDir  string
 	JWM     string
+	St      string
 	BinPath string // os.PathListSeparator-joined dirs to prepend to PATH
 }
 
@@ -65,13 +72,24 @@ func Ensure() (Paths, error) {
 	if err != nil {
 		return Paths{}, fmt.Errorf("unpack JWM runtime: %w", err)
 	}
+	st := stArchive(runtime.GOARCH)
+	if st == nil {
+		return Paths{}, fmt.Errorf("unsupported st architecture %s", runtime.GOARCH)
+	}
+	stSum := sha256.Sum256(st)
+	sdir, err := unpack(st, hex.EncodeToString(stSum[:]), cacheRoot)
+	if err != nil {
+		return Paths{}, fmt.Errorf("unpack st runtime: %w", err)
+	}
 	binX := filepath.Join(xdir, "bin")
 	binJ := filepath.Join(jdir, "bin")
+	binS := filepath.Join(sdir, "bin")
 	return Paths{
 		Xvnc:    filepath.Join(xdir, pdruntime.XvncPath), // XvncPath is archive-root-relative: "bin/Xvnc"
 		XKBDir:  filepath.Join(xdir, pdruntime.XKBDir),
 		JWM:     filepath.Join(binJ, "jwm"),
-		BinPath: binX + string(os.PathListSeparator) + binJ,
+		St:      filepath.Join(binS, "st"),
+		BinPath: binX + string(os.PathListSeparator) + binJ + string(os.PathListSeparator) + binS,
 	}, nil
 }
 
@@ -81,6 +99,17 @@ func jwmArchive(arch string) []byte {
 		return jwmAMD64
 	case "arm64":
 		return jwmARM64
+	default:
+		return nil
+	}
+}
+
+func stArchive(arch string) []byte {
+	switch arch {
+	case "amd64":
+		return stAMD64
+	case "arm64":
+		return stARM64
 	default:
 		return nil
 	}

@@ -409,12 +409,13 @@ func TestMonitorDeathErrorWrapsCause(t *testing.T) {
 	}
 }
 
-// Safety net F12: the default terminal must be single-sourced — the JWM menu
-// entry and Start's default app have to render from the same argv, so changing
-// the terminal cannot desynchronize the two representations.
-// RED before the fix: defaultTerminal does not exist (compile error).
-func TestWMConfigTerminalMatchesDefaultApp(t *testing.T) {
-	t.Setenv("HOME", t.TempDir()) // no user .jwmrc: force the generated config
+// The JWM menu entry must render the same terminal the session boots with:
+// the embedded st as its bare name (JWM resolves it through the runtime
+// BinPath on its PATH) with its font argument shell-quoted, explicit apps
+// quoted the same way (JWM runs menu commands through sh -c), the maximize
+// group only for the embedded st, and a user ~/.jwmrc still wins over the
+// generated config.
+func TestWMConfigRendersInitialApp(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("REMDSK_STATE_DIR", root)
 	// Production precondition: runSupervisor saves the session metadata
@@ -423,19 +424,95 @@ func TestWMConfigTerminalMatchesDefaultApp(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, "sessions"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	path, err := ensureWMConfig(&state.Session{ID: "wmtest"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := strings.Join(defaultTerminal, " ")
-	line := `<Program label="Terminal">` + want + `</Program>`
-	if !strings.Contains(string(body), line) {
-		t.Fatalf("JWM config does not render the default terminal %q as one Program line:\n%s", want, body)
-	}
+	stPath := filepath.Join(root, "cache", "runtime", "digest", "bin", "st")
+
+	t.Run("embedded st renders bare name with quoted font and maximize group", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir()) // no user .jwmrc: force the generated config
+		s := &state.Session{ID: "wm-st", InitialApp: []string{stPath, "-f",
+			"Liberation Mono:pixelsize=16:antialias=true:autohint=true"}}
+		path, err := ensureWMConfig(s, runtime.Paths{St: stPath})
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The bare name resolves through JWM's PATH (runtime BinPath); the
+		// font argument contains a space, so JWM's sh -c must receive it
+		// quoted as a single argument.
+		want := `<Program label="Terminal">st -f 'Liberation Mono:pixelsize=16:antialias=true:autohint=true'</Program>`
+		if !strings.Contains(string(body), want) {
+			t.Fatalf("JWM config does not render the quoted st font %q:\n%s", want, body)
+		}
+		// The boot window and menu-launched windows start maximized: JWM
+		// matches Group <Name> against the WM_CLASS instance name, which st
+		// sets to its termname.
+		for _, want := range []string{
+			"<Group>",
+			"<Name>st-256color</Name>",
+			"<Option>maximized</Option>",
+		} {
+			if !strings.Contains(string(body), want) {
+				t.Fatalf("JWM config does not render the maximize group %q:\n%s", want, body)
+			}
+		}
+	})
+
+	t.Run("explicit app renders verbatim argv", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		s := &state.Session{ID: "wm-app", InitialApp: []string{"alacritty", "--flag"}}
+		path, err := ensureWMConfig(s, runtime.Paths{St: stPath})
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := `<Program label="Terminal">alacritty --flag</Program>`
+		if !strings.Contains(string(body), want) {
+			t.Fatalf("JWM config does not render the explicit argv %q:\n%s", want, body)
+		}
+		if strings.Contains(string(body), "maximized") {
+			t.Fatalf("explicit app must not get the st maximize group:\n%s", body)
+		}
+	})
+
+	t.Run("explicit app args with spaces are shell-quoted", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		s := &state.Session{ID: "wm-quote", InitialApp: []string{"myterm", "--title", "hello world"}}
+		path, err := ensureWMConfig(s, runtime.Paths{St: stPath})
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// JWM runs menu commands through sh -c: an unquoted space would
+		// split the argument into two words.
+		want := `<Program label="Terminal">myterm --title 'hello world'</Program>`
+		if !strings.Contains(string(body), want) {
+			t.Fatalf("JWM config does not shell-quote the argv %q:\n%s", want, body)
+		}
+	})
+
+	t.Run("user jwmrc wins", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		userConf := filepath.Join(home, ".jwmrc")
+		if err := os.WriteFile(userConf, []byte("<JWM/>\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		path, err := ensureWMConfig(&state.Session{ID: "wm-user"}, runtime.Paths{St: stPath})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if path != userConf {
+			t.Fatalf("ensureWMConfig = %q, want user config %q", path, userConf)
+		}
+	})
 }
 
 // Safety net F10: the supervisor IPC channel carries the whole session JSON

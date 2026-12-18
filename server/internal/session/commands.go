@@ -12,17 +12,31 @@ import (
 	"remdesk/server/internal/state"
 )
 
-// defaultTerminal is the application started when none is given. It is the
-// single source for the terminal command: Start uses it as the default app
-// and ensureWMConfig renders the same argv into the JWM menu, so changing
-// the terminal cannot desynchronize the two representations (F12).
-var defaultTerminal = []string{"xterm", "-bg", "black", "-fg", "white", "-fa", "Monospace", "-fs", "11"}
+// stFont is the font pattern for the embedded terminal: st's upstream
+// default family and rendering hints at a larger pixel size. It rides along
+// as a -f argument so the vendored st stays byte-identical (no config
+// patches).
+const stFont = "Liberation Mono:pixelsize=16:antialias=true:autohint=true"
+
+// resolveInitialApp returns the argv for the session's initial app. Explicit
+// user apps pass through verbatim; otherwise the default is the embedded st,
+// referenced by absolute path because exec.Command resolves bare names
+// against the supervisor's own PATH, which lacks the runtime BinPath. The
+// (deferred) popular-terminal fallback chain would slot in between these two
+// branches.
+func resolveInitialApp(c config.StartConfig, paths runtime.Paths) []string {
+	if len(c.App) > 0 {
+		return append([]string(nil), c.App...)
+	}
+	return []string{paths.St, "-f", stFont}
+}
 
 func Start(c config.StartConfig) error {
 	if err := config.ValidateStart(c); err != nil {
 		return err
 	}
-	if _, err := runtime.Ensure(); err != nil {
+	paths, err := runtime.Ensure()
+	if err != nil {
 		return err
 	}
 	if err := state.PruneStale(); err != nil {
@@ -41,10 +55,7 @@ func Start(c config.StartConfig) error {
 	if err != nil {
 		return err
 	}
-	app := c.App
-	if len(app) == 0 {
-		app = append([]string(nil), defaultTerminal...)
-	}
+	app := resolveInitialApp(c, paths)
 	s := &state.Session{
 		ID: id, Display: display, VNCPort: vnc, HTTPPort: httpPort,
 		Workdir: c.Workdir, Resolution: c.Resolution, CreatedAt: time.Now(),
