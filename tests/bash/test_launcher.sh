@@ -733,13 +733,20 @@ out=$( cd "$TMP" && ./remdesk --session abc123 user@host 2>&1 ) || rc=$?
 (( rc == 0 )) || { echo "26 plain reconnect failed (rc=$rc, got: $out)" >&2; fail=1; }
 ! grep -q 'ignored when reconnecting' <<<"$out" || { echo "26 plain reconnect must not warn (got: $out)" >&2; fail=1; }
 
-# 27. Probe batching: HOME/arch/version/sum ride two marker-separated ssh
-# calls, not four single-shot probes.
+# 27. Probe batching: HOME/arch ride ONE marker-separated ssh call and
+# version/sum ride ONE — co-location, not just marker presence: a split
+# back into single-shot probes would carry the markers on separate log
+# lines and must fail here.
 : > "$MOCK_LOG"
 ( cd "$TMP" && ./remdesk user@host ) >"$TMP/out27" 2>&1 || { echo "27 run failed"; cat "$TMP/out27"; fail=1; }
-for m in 'REMDSK_HOME=' 'REMDSK_ARCH=' 'REMDSK_VERSION=' 'REMDSK_SUM='; do
-  grep -q -F "$m" "$MOCK_LOG" || { echo "27 batch marker missing: $m" >&2; fail=1; }
-done
+cnt() { grep -cF "$1" "$MOCK_LOG" || true; }
+both() { { grep -F "$1" "$MOCK_LOG" || true; } | grep -cF "$2" || true; }
+[[ "$(cnt 'REMDSK_HOME=')" == 1 && "$(cnt 'REMDSK_ARCH=')" == 1 \
+   && "$(both 'REMDSK_HOME=' 'REMDSK_ARCH=')" == 1 ]] \
+  || { echo "27 batch 1 is not a single co-located ssh call" >&2; fail=1; }
+[[ "$(cnt 'REMDSK_VERSION=')" == 1 && "$(cnt 'REMDSK_SUM=')" == 1 \
+   && "$(both 'REMDSK_VERSION=' 'REMDSK_SUM=')" == 1 ]] \
+  || { echo "27 batch 2 is not a single co-located ssh call" >&2; fail=1; }
 
 # 28. Launch phase lines: every phase marks itself on stderr, in order; the
 # reconnect path says reconnecting instead of starting.
