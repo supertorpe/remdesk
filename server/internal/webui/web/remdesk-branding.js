@@ -3,7 +3,12 @@
  * First-party remdesk asset — NOT part of the vendored noVNC tree.
  * Injected into vnc.html by webui.transformVncHTML; served alongside it.
  *
- * 1. Belt-and-braces tab title (the server already rewrites <title>).
+ * 1. Tab title: the server rewrites <title> once, but stock ui.js overwrites
+ *    document.title again on connect ("<name> - noVNC") and on disconnect
+ *    ("noVNC"), so a MutationObserver on <title> restores "remdesk" whenever
+ *    it differs. The inequality guard keeps the restore convergent: an
+ *    equal-value write is never performed, so the observer is not fed by its
+ *    own mutations.
  * 2. Rewrites the stock "Connected (unencrypted) to ..." status to
  *    "Connected (secure via SSH tunnel) to ...". The traffic rides the
  *    SSH tunnel; the stock parenthetical reads as a security warning.
@@ -13,12 +18,24 @@
  *
  * DOM contract: ui.js showStatus() assigns statusElem.textContent, which
  * replaces the div's children with a single text node — hence watching
- * both addedNodes and characterData on #noVNC_status.
+ * both addedNodes and characterData on #noVNC_status, plus a one-time sweep
+ * of whatever the div already contains at attach.
  */
 (function () {
     "use strict";
 
-    document.title = "remdesk";
+    function restoreTitle() {
+        if (document.title !== "remdesk") {
+            document.title = "remdesk";
+        }
+    }
+    restoreTitle();
+
+    var titleEl = document.querySelector("title");
+    if (titleEl) {
+        var titleObserver = new MutationObserver(restoreTitle);
+        titleObserver.observe(titleEl, { childList: true, characterData: true, subtree: true });
+    }
 
     var status = document.getElementById("noVNC_status");
     if (!status) {
@@ -32,6 +49,9 @@
                 .split("(unencrypted)").join("(secure via SSH tunnel)");
         }
     }
+
+    // Sweep nodes that may already be present at attach time.
+    status.childNodes.forEach(rewrite);
 
     var observer = new MutationObserver(function (mutations) {
         for (var i = 0; i < mutations.length; i++) {

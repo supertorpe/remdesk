@@ -132,6 +132,13 @@ func TestHandlerServesBrandingScript(t *testing.T) {
 	// this repo; real-DOM behavior is a manual-checklist item):
 	for _, want := range []string{
 		`document.title = "remdesk"`,
+		// Steady-state title contract (review fix-pass): stock ui.js
+		// overwrites document.title on connect/disconnect, so the asset
+		// must watch <title> and restore "remdesk" — guarded by an
+		// inequality check so the restore converges instead of feeding
+		// the observer in a loop.
+		`document.title !== "remdesk"`,
+		`querySelector("title")`,
 		`getElementById("noVNC_status")`,
 		`(unencrypted)`,
 		`(secure via SSH tunnel)`,
