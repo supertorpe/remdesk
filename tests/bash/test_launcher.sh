@@ -602,5 +602,24 @@ if grep -qE 'forwarded|ended' "$TMP/out21"; then echo "21 Ctrl-C printed a tunne
 grep -q -- ' stop ' "$MOCK_LOG" || { echo "21 Ctrl-C did not stop the session" >&2; fail=1; }
 if (( rc == 0 )); then echo "21 Ctrl-C exited 0" >&2; fail=1; fi
 
+# 22. The launcher preflights its own tools: a missing ssh must produce a
+# friendly message, not a raw command-not-found deep in the run. Invoke via
+# "$BASH" (absolute path), NOT `bash`: bash applies a leading PATH= assignment
+# BEFORE looking up the command name, so `PATH=... bash ...` dies with 127
+# before the launcher starts; an absolute path skips the PATH lookup entirely.
+# The launcher itself then runs with the restricted PATH the child sees.
+mkdir -p "$TMP/min1" "$TMP/min2"
+ln -s "$(command -v dirname)" "$TMP/min1/dirname"
+ln -s "$(command -v dirname)" "$TMP/min2/dirname"
+ln -s "$TMP/bin/ssh" "$TMP/min2/ssh"
+rc=0
+out=$( PATH="$TMP/min1" "$BASH" "$ROOT/remdesk" user@host 2>&1 ) || rc=$?
+if (( rc == 0 )); then echo "22 missing-tool run exited 0" >&2; fail=1; fi
+grep -q 'missing required tool: ssh' <<<"$out" || { echo "22 preflight message missing (got: $out)" >&2; fail=1; }
+rc=0
+out=$( PATH="$TMP/min2" "$BASH" "$ROOT/remdesk" user@host 2>&1 ) || rc=$?
+if (( rc == 0 )); then echo "22b missing sha256sum run exited 0" >&2; fail=1; fi
+grep -q 'missing required tool: sha256sum' <<<"$out" || { echo "22b message missing (got: $out)" >&2; fail=1; }
+
 if [ "$fail" -ne 0 ]; then exit 1; fi
 echo "launcher harness: PASS"

@@ -86,6 +86,15 @@ note: list and status are not read-only: they first prune stale
 EOF
 }
 
+# Fail with a friendly message instead of a raw command-not-found deep in the
+# run (install.sh:9-14 does the same for its own tools).
+preflight_tools() {
+  local tool
+  for tool in ssh sha256sum; do
+    command -v -- "$tool" >/dev/null 2>&1 || die "missing required tool: $tool"
+  done
+}
+
 CONFIG_FILE="${REMDSK_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/remdesk/config}"
 
 update_config_get() {
@@ -250,6 +259,8 @@ if [[ $cmd == update ]]; then
   update_run
   exit 0
 fi
+
+preflight_tools
 
 # Opt-in update check (installed copies only; silent on any failure).
 update_check
