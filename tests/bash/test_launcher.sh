@@ -565,6 +565,17 @@ unset MOCK_REMOTE_SUM
 if grep -q 'mkdir -p' "$MOCK_LOG"; then echo "14 upload branch ran despite matching checksums" >&2; fail=1; fi
 if grep -q 'chmod +x' "$MOCK_LOG"; then echo "14 chmod ran despite matching checksums" >&2; fail=1; fi
 
+# 14b. A remote path containing a backslash makes GNU sha256sum prefix its
+# output line with '\' (coreutils escaping). Left unstripped, the sum never
+# matches the local one and every run re-uploads forever.
+: > "$MOCK_LOG"
+probe_sum="$(sha256sum probe 2>/dev/null | awk '{print $1}')"
+export MOCK_REMOTE_SUM="\\$probe_sum"
+( cd "$TMP" && ./remdesk user@host ) >/dev/null 2>&1 || { echo "14b session failed" >&2; fail=1; }
+unset MOCK_REMOTE_SUM
+if grep -q 'mkdir -p' "$MOCK_LOG"; then echo "14b backslash-escaped sum forced a re-upload" >&2; fail=1; fi
+if grep -q 'chmod +x' "$MOCK_LOG"; then echo "14b chmod ran despite matching (escaped) checksums" >&2; fail=1; fi
+
 # 15. Server-path handling: whatever --server-path contains, the value may
 # reach remote commands only in shell-escaped form; the raw input string
 # must never appear in a remote command.

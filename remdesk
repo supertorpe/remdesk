@@ -384,9 +384,13 @@ remote_ver=""; remote_sum=""
 while IFS= read -r ln; do
   case $ln in
     REMDSK_VERSION=*) remote_ver="${ln#REMDSK_VERSION=}";;
-    REMDSK_SUM=*) remote_sum="${ln#REMDSK_SUM=}";;
+    REMDSK_SUM=*) remote_sum="${ln#REMDSK_SUM=}" ;;
   esac
 done <<<"$SSH_PROBE_OUT"
+# GNU sha256sum prefixes its output line with '\' when the FILENAME contains
+# a backslash. A checksum is hex-only, so a leading '\' can never be part of
+# the value — strip it or a backslash in --server-path re-uploads forever.
+remote_sum="${remote_sum#\\}"
 local_sum="$(sha256sum "$local_bin" | awk '{print $1}')"
 if ((update)) || [[ -z $remote_ver ]] || [[ $remote_sum != "$local_sum" ]]; then
   # The transfer does not create remote parent directories; a fresh account
