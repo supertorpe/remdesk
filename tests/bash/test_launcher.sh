@@ -251,12 +251,14 @@ grep -q 'releases/latest' "$MOCK_LOG" && { echo "7c API called despite REMDSK_UP
 # 7d. newer tag produces the hint line
 : > "$MOCK_LOG"
 export MOCK_LATEST_TAG=v2.0.0
+rm -f "$TMP/update-check-cache"   # 7d: exercise a fresh fetch, not the TTL cache
 ( cd "$TMP/inst2" && ./remdesk user@host ) >"$TMP/out7d" 2>&1 || { echo "7d session failed"; cat "$TMP/out7d"; fail=1; }
 grep -q '2.0.0 available' "$TMP/out7d" || { echo "7d hint not printed" >&2; fail=1; }
 
 # 7e. API failure is silent and the session still starts
 : > "$MOCK_LOG"
 export MOCK_API_FAIL=1
+rm -f "$TMP/update-check-cache"   # 7e: exercise the failed-fetch path, not the TTL cache
 ( cd "$TMP/inst2" && ./remdesk user@host ) >"$TMP/out7e" 2>&1 || { echo "7e session failed on API failure"; cat "$TMP/out7e"; fail=1; }
 grep -q 'available' "$TMP/out7e" && { echo "7e hint printed on API failure" >&2; fail=1; }
 unset MOCK_API_FAIL
@@ -288,6 +290,39 @@ if grep -qv '^remdesk: ' "$TMP/err7g"; then
   echo "7g unexpected non-remdesk stderr output" >&2; fail=1
 fi
 chmod 755 "$TMP/ro"
+
+# 7h. update-check TTL cache: a fresh entry answers the next run without the
+# API; an expired entry refetches; a skipped check never writes.
+rm -f "$REMDSK_CONFIG" "$TMP/update-check-cache"
+export MOCK_LATEST_TAG=v2.0.0
+: > "$MOCK_LOG"
+( cd "$TMP/inst2" && ./remdesk user@host ) >"$TMP/out7h1" 2>&1 || { echo "7h1 run failed"; cat "$TMP/out7h1"; fail=1; }
+grep -q 'releases/latest' "$MOCK_LOG" || { echo "7h1 miss did not call the API" >&2; fail=1; }
+[[ -f "$TMP/update-check-cache" ]] || { echo "7h1 cache not written" >&2; fail=1; }
+grep -q '^tag=2.0.0$' "$TMP/update-check-cache" || { echo "7h1 cache tag wrong" >&2; fail=1; }
+grep -q '^ts=[0-9]\+$' "$TMP/update-check-cache" || { echo "7h1 cache ts missing" >&2; fail=1; }
+[[ $(stat -c %a "$TMP/update-check-cache" 2>/dev/null) == 600 ]] || { echo "7h1 cache not 0600" >&2; fail=1; }
+grep -q '2.0.0 available' "$TMP/out7h1" || { echo "7h1 hint not printed" >&2; fail=1; }
+
+: > "$MOCK_LOG"
+( cd "$TMP/inst2" && ./remdesk user@host ) >"$TMP/out7h2" 2>&1 || { echo "7h2 run failed"; cat "$TMP/out7h2"; fail=1; }
+if grep -q 'releases/latest' "$MOCK_LOG"; then echo "7h2 cache hit still called the API" >&2; fail=1; fi
+grep -q '2.0.0 available' "$TMP/out7h2" || { echo "7h2 cache hit lost the hint" >&2; fail=1; }
+
+# Guard: in a red state the cache may not exist; 7h1/7h2 already fail loudly
+# then, so the no-op cannot mask anything.
+sed -i 's/^ts=.*/ts=1/' "$TMP/update-check-cache" || true
+: > "$MOCK_LOG"
+( cd "$TMP/inst2" && ./remdesk user@host ) >"$TMP/out7h3" 2>&1 || { echo "7h3 run failed"; cat "$TMP/out7h3"; fail=1; }
+grep -q 'releases/latest' "$MOCK_LOG" || { echo "7h3 expired cache did not refetch" >&2; fail=1; }
+
+echo 'AUTOUPDATE=no' > "$REMDSK_CONFIG"
+rm -f "$TMP/update-check-cache"
+: > "$MOCK_LOG"
+( cd "$TMP/inst2" && ./remdesk user@host ) >"$TMP/out7h4" 2>&1 || { echo "7h4 run failed"; cat "$TMP/out7h4"; fail=1; }
+if grep -q 'releases/latest' "$MOCK_LOG"; then echo "7h4 skipped check called the API" >&2; fail=1; fi
+[ ! -f "$TMP/update-check-cache" ] || { echo "7h4 skipped check wrote a cache" >&2; fail=1; }
+rm -f "$REMDSK_CONFIG" "$TMP/update-check-cache"
 
 # 8. remdesk update
 mk_release_fixture() { # $1: version, $2: good|bad -> echoes tarball path

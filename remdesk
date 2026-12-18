@@ -97,6 +97,10 @@ preflight_tools() {
 }
 
 CONFIG_FILE="${REMDSK_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/remdesk/config}"
+# Update-check cache lives beside the config file: one GitHub API hit per
+# UPDATE_CHECK_TTL seconds instead of one per run.
+UPDATE_CACHE_FILE="$(dirname -- "$CONFIG_FILE")/update-check-cache"
+UPDATE_CHECK_TTL=21600  # 6 hours
 
 update_config_get() {
   local v=""
@@ -114,6 +118,25 @@ update_config_set() {
   # 2>/dev/null must precede the file redirection: bash reports a failed
   # redirection on the stderr in effect at that point.
   printf 'AUTOUPDATE=%s\n' "$1" 2>/dev/null > "$CONFIG_FILE" || return 0
+}
+
+update_cache_get() { # echoes the cached tag when fresh, nothing otherwise
+  local tag="" ts="" now=""
+  [[ -f $UPDATE_CACHE_FILE ]] || return 0
+  tag="$(sed -n 's/^tag=//p' "$UPDATE_CACHE_FILE" | tail -n1)"
+  ts="$(sed -n 's/^ts=//p' "$UPDATE_CACHE_FILE" | tail -n1)"
+  now="$(date +%s 2>/dev/null)" || now=""
+  [[ -n $tag && $ts =~ ^[0-9]+$ && -n $now ]] || return 0
+  (( now - ts < UPDATE_CHECK_TTL )) || return 0
+  printf '%s\n' "$tag"
+}
+
+update_cache_set() { # $1: tag; never fatal, never noisy (update_config_set contract)
+  local ts
+  ts="$(date +%s 2>/dev/null)" || ts=""
+  [[ -n $ts ]] || return 0
+  mkdir -p -- "$(dirname -- "$UPDATE_CACHE_FILE")" 2>/dev/null || return 0
+  ( umask 077; printf 'tag=%s\nts=%s\n' "$1" "$ts" > "$UPDATE_CACHE_FILE" ) 2>/dev/null || return 0
 }
 
 github_latest_tag() { # $1: curl --max-time seconds
@@ -151,9 +174,16 @@ update_check() {
   pref="$(update_config_get)"
   [[ -n $pref ]] || pref="$(update_prompt)"
   [[ $pref == yes ]] || return 0
+  # One API hit per TTL: a fresh cache entry answers the check without the
+  # network; a miss fetches and re-arms the cache. A failed fetch leaves the
+  # previous entry (stale-but-valid until its TTL) alone.
   local latest
-  latest="$(github_latest_tag 2 2>/dev/null)" || latest=""
-  latest="${latest#v}"
+  latest="$(update_cache_get)" || latest=""
+  if [[ -z $latest ]]; then
+    latest="$(github_latest_tag 2 2>/dev/null)" || latest=""
+    latest="${latest#v}"
+    [[ -n $latest ]] && update_cache_set "$latest"
+  fi
   [[ -n $latest ]] || return 0
   if version_newer "$latest" "$VERSION"; then
     printf 'remdesk: %s available — run '\''remdesk update'\'' to upgrade\n' "$latest" >&2
