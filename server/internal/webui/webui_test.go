@@ -117,3 +117,29 @@ func TestHandlerServesAssetsUntouched(t *testing.T) {
 		}
 	}
 }
+
+func TestHandlerServesBrandingScript(t *testing.T) {
+	rec := httptest.NewRecorder()
+	Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/"+brandingScriptSrc, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /%s = %d", brandingScriptSrc, rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "text/javascript; charset=utf-8" && ct != "application/javascript; charset=utf-8" {
+		t.Fatalf("Content-Type = %q", ct)
+	}
+	body := rec.Body.String()
+	// The runtime contract, asserted at the byte level (no JS harness in
+	// this repo; real-DOM behavior is a manual-checklist item):
+	for _, want := range []string{
+		`document.title = "remdesk"`,
+		`getElementById("noVNC_status")`,
+		`(unencrypted)`,
+		`(secure via SSH tunnel)`,
+		`addedNodes`, // showStatus assigns textContent -> inserted text node
+		`characterData`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("branding script lacks %q", want)
+		}
+	}
+}
