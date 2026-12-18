@@ -62,6 +62,7 @@ differs).
     ./remdesk list user@host
     ./remdesk status user@host
     ./remdesk stop user@host --session <ID>
+    ./remdesk exec user@host --session <ID> -- xterm -e bash
 
 Options: `--workdir`, `--resolution`, `--local-port`, `--keep`, `--session`,
 `--server-path`, `--update`, `--help`, `--version`.
@@ -75,6 +76,8 @@ on the remote host by `remdesk-server` (default:
 With `--keep`, the session and its apps survive disconnect; reconnect with
 `--session ID`. Without it, the session is stopped when the local command exits.
 Explicit `remdesk stop` always stops the session.
+`remdesk exec [user@]host --session ID -- APP ARG...` spawns another app into
+a live session (mirrors `remdesk-server exec`).
 
 Remote server commands (also available over SSH):
 
@@ -83,7 +86,7 @@ Remote server commands (also available over SSH):
     remdesk-server list
     remdesk-server status [ID]
     remdesk-server exec ID -- APP ARG...
-    remdesk-server logs ID
+    remdesk-server logs [-f] ID
     remdesk-server persist ID
     remdesk-server version
 

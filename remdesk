@@ -61,6 +61,7 @@ usage:
   remdesk stop [user@]host [--session ID]
   remdesk list [user@]host
   remdesk status [user@]host
+  remdesk exec [user@]host --session ID -- APP ARG...
   remdesk update
   remdesk --help
   remdesk --version
@@ -219,7 +220,7 @@ update_run() {
 
 cmd=""
 [[ $# -gt 0 ]] && case "$1" in
-  stop|list|status|update) cmd="$1"; shift ;;
+  stop|list|status|update|exec) cmd="$1"; shift ;;
 esac
 
 target=""
@@ -286,6 +287,12 @@ case "$cmd" in
   stop)
     [[ -n $session_id ]] || die "stop needs --session ID"
     remote_cmd "$server_path" stop "$session_id"
+    exit 0
+    ;;
+  exec)
+    [[ -n $session_id ]] || die "exec needs --session ID"
+    (( ${#app[@]} > 0 )) || die "exec needs an application command after --"
+    remote_cmd "$server_path" exec "$session_id" -- "${app[@]}"
     exit 0
     ;;
 esac

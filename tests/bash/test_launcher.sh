@@ -621,5 +621,26 @@ out=$( PATH="$TMP/min2" "$BASH" "$ROOT/remdesk" user@host 2>&1 ) || rc=$?
 if (( rc == 0 )); then echo "22b missing sha256sum run exited 0" >&2; fail=1; fi
 grep -q 'missing required tool: sha256sum' <<<"$out" || { echo "22b message missing (got: $out)" >&2; fail=1; }
 
+# 23. exec passthrough: the app argv reaches the remote server verbatim, and
+# the missing pieces are refused with clear messages. remote_cmd joins the
+# %q-escaped words with plain spaces, and nothing in this command line needs
+# escaping (verified: path words, --, -e are all %q-safe), so the log carries
+# plain forms — grep patterns must NOT carry literal backslashes (single
+# quotes keep them, and -F matches them literally).
+: > "$MOCK_LOG"
+( cd "$TMP" && ./remdesk exec --session abc123 user@host -- xterm -e bash ) >/dev/null 2>&1 \
+  || { echo "23 exec failed" >&2; fail=1; }
+grep -qF 'exec abc123' "$MOCK_LOG" || { echo "23 exec verb not forwarded (got: $(cat "$MOCK_LOG"))" >&2; fail=1; }
+grep -qF 'xterm -e bash' "$MOCK_LOG" || { echo "23 app argv not forwarded verbatim (got: $(cat "$MOCK_LOG"))" >&2; fail=1; }
+rc=0
+out=$( cd "$TMP" && ./remdesk exec user@host -- xterm 2>&1 ) || rc=$?
+if (( rc == 0 )); then echo "23 exec without --session exited 0" >&2; fail=1; fi
+grep -q 'exec needs --session ID' <<<"$out" || { echo "23 missing --session refusal (got: $out)" >&2; fail=1; }
+rc=0
+out=$( cd "$TMP" && ./remdesk exec --session abc123 user@host 2>&1 ) || rc=$?
+if (( rc == 0 )); then echo "23 exec without app exited 0" >&2; fail=1; fi
+grep -q 'needs an application command' <<<"$out" || { echo "23 missing app refusal (got: $out)" >&2; fail=1; }
+"$ROOT/remdesk" --help | grep -q 'remdesk exec' || { echo "23 usage lacks exec" >&2; fail=1; }
+
 if [ "$fail" -ne 0 ]; then exit 1; fi
 echo "launcher harness: PASS"
