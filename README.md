@@ -67,6 +67,14 @@ differs).
 Options: `--workdir`, `--resolution`, `--local-port`, `--keep`, `--session`,
 `--server-path`, `--update`, `--help`, `--version`.
 
+Session ids may be abbreviated to any unique prefix of 3 or more characters
+for `stop`, `status`, `logs`, `exec`, and `persist`; an ambiguous prefix
+errors with the candidates.
+
+`remdesk list` prints a human-friendly table (id, state, age, resolution,
+app, persist). `--full` shows whole session ids; `--machine` restores the
+legacy parseable line for scripts.
+
 Environment: `REMDSK_SERVER_BIN` overrides the local server binary the
 launcher uploads (default: `dist/remdesk-server-linux-<remote-arch>` next to
 the script). `REMDSK_STATE_DIR` overrides the state directory and is applied

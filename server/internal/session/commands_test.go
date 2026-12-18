@@ -78,7 +78,7 @@ func TestListPrunesStaleSessions(t *testing.T) {
 	r, w, _ := os.Pipe()
 	os.Stdout = w
 	defer func() { os.Stdout = oldOut }()
-	if err := List(); err != nil {
+	if err := List(false, false); err != nil {
 		t.Fatal(err)
 	}
 	_ = w.Close()
@@ -140,6 +140,103 @@ func TestResolveID(t *testing.T) {
 				t.Fatalf("resolveID(%q) = %q, want %q", tc.in, got, tc.want)
 			}
 		})
+	}
+}
+
+// captureStdout runs fn with os.Stdout piped and returns what it printed.
+func captureStdout(t *testing.T, fn func() error) string {
+	t.Helper()
+	oldOut := os.Stdout
+	r, w, _ := os.Pipe()
+	os.Stdout = w
+	err := fn()
+	_ = w.Close()
+	os.Stdout = oldOut
+	out, _ := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
+}
+
+// listFixture saves a session that survives PruneStale: IsStale dials the
+// control socket (fails here) and then checks the supervisor PID's start
+// identity, so the fixture records this test process's own PID and start
+// identity — verifiably alive, hence "running".
+func listFixture(t *testing.T, id string) {
+	t.Helper()
+	start, err := proc.Identity(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &state.Session{
+		ID: id, Display: 1, HTTPPort: 6080, Resolution: "1920x1080",
+		CreatedAt:  time.Now().Add(-90 * time.Second),
+		InitialApp: []string{"xterm", "-e", "bash"},
+		Persist:    true, Workdir: "/home/u",
+		SupervisorPID: os.Getpid(), SupervisorStart: start,
+	}
+	if err := state.Save(s); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestListEmptySaysNoSessions(t *testing.T) {
+	t.Setenv("REMDSK_STATE_DIR", t.TempDir())
+	out := captureStdout(t, func() error { return List(false, false) })
+	if out != "no sessions\n" {
+		t.Fatalf("List on empty state = %q, want \"no sessions\\n\"", out)
+	}
+}
+
+func TestListHumanColumns(t *testing.T) {
+	t.Setenv("REMDSK_STATE_DIR", t.TempDir())
+	listFixture(t, "abcdef0123456789")
+	out := captureStdout(t, func() error { return List(false, false) })
+	for _, want := range []string{"abcdef01", "running", "1m", "1920x1080", "xterm -e bash", "yes"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("List line %q lacks %q", out, want)
+		}
+	}
+	if strings.Contains(out, "abcdef0123456789") {
+		t.Fatalf("default list must show the 8-char id, got %q", out)
+	}
+}
+
+func TestListFullShowsWholeID(t *testing.T) {
+	t.Setenv("REMDSK_STATE_DIR", t.TempDir())
+	listFixture(t, "abcdef0123456789")
+	out := captureStdout(t, func() error { return List(true, false) })
+	if !strings.Contains(out, "abcdef0123456789") {
+		t.Fatalf("List(--full) = %q, want the full 16-char id", out)
+	}
+}
+
+func TestListMachineKeepsOldLine(t *testing.T) {
+	t.Setenv("REMDSK_STATE_DIR", t.TempDir())
+	listFixture(t, "abcdef0123456789")
+	out := captureStdout(t, func() error { return List(false, true) })
+	want := "abcdef0123456789 running :1 http=6080 persist=true workdir=/home/u\n"
+	if out != want {
+		t.Fatalf("List(--machine) = %q, want %q", out, want)
+	}
+}
+
+func TestHumanAge(t *testing.T) {
+	tests := []struct {
+		d    time.Duration
+		want string
+	}{
+		{45 * time.Second, "45s"},
+		{90 * time.Second, "1m"},
+		{2 * time.Hour, "2h"},
+		{25 * time.Hour, "1d"},
+		{5 * 24 * time.Hour, "5d"},
+	}
+	for _, tc := range tests {
+		if got := humanAge(tc.d); got != tc.want {
+			t.Fatalf("humanAge(%s) = %q, want %q", tc.d, got, tc.want)
+		}
 	}
 }
 

@@ -49,10 +49,20 @@ func main() {
 	case "stop":
 		err = oneArg(cmd, args, session.Stop)
 	case "list":
-		err = session.List()
+		fs := flag.NewFlagSet("list", flag.ContinueOnError)
+		full := fs.Bool("full", false, "print full session ids")
+		machine := fs.Bool("machine", false, "legacy machine-readable lines")
+		if e := fs.Parse(args); e != nil {
+			os.Exit(2)
+		}
+		if fs.NArg() != 0 {
+			err = fmt.Errorf("usage: remdesk-server list [--full|--machine]")
+		} else {
+			err = session.List(*full, *machine)
+		}
 	case "status":
 		if len(args) == 0 {
-			err = session.List()
+			err = session.List(false, false)
 		} else {
 			err = session.Status(args[0])
 		}
@@ -110,14 +120,15 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   remdesk-server start [--workdir DIR] [--resolution WxH] [--keep] [-- APP ARG...]
   remdesk-server stop ID
-  remdesk-server list
+  remdesk-server list [--full|--machine]
   remdesk-server status [ID]
   remdesk-server exec ID -- APP ARG...
   remdesk-server logs [-f] ID
   remdesk-server persist ID
   remdesk-server version
 
-note: list and status are not read-only: they first prune stale
+note: session IDs may be given as unique prefixes (3+ chars).
+      list and status are not read-only: they first prune stale
       sessions, killing their recorded process groups and deleting
       their metadata and sockets (session logs are kept for diagnosis).`)
 }

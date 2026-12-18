@@ -193,7 +193,26 @@ func Stop(id string) error {
 	return err
 }
 
-func List() error {
+// humanAge formats an elapsed duration the way a person reads it: 45s, 3m,
+// 2h, 4d.
+func humanAge(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%dd", int(d.Hours()/24))
+	}
+}
+
+// List prints the session inventory. The default is human-readable: an
+// 8-char id, state, age, resolution, app, and persist flag. full widens the
+// id column to the whole id; machine restores the legacy parseable line for
+// scripts (the launcher's stdout contract).
+func List(full, machine bool) error {
 	if err := state.PruneStale(); err != nil {
 		return err
 	}
@@ -201,13 +220,31 @@ func List() error {
 	if err != nil {
 		return err
 	}
+	if len(sessions) == 0 {
+		fmt.Println("no sessions")
+		return nil
+	}
 	for _, s := range sessions {
 		stateText := "stale"
 		if !state.IsStale(s) {
 			stateText = "running"
 		}
-		fmt.Printf("%s %s :%d http=%d persist=%t workdir=%s\n",
-			s.ID, stateText, s.Display, s.HTTPPort, s.Persist, s.Workdir)
+		if machine {
+			fmt.Printf("%s %s :%d http=%d persist=%t workdir=%s\n",
+				s.ID, stateText, s.Display, s.HTTPPort, s.Persist, s.Workdir)
+			continue
+		}
+		id := s.ID
+		if !full && len(id) > 8 {
+			id = id[:8]
+		}
+		app := strings.Join(s.InitialApp, " ")
+		persist := "no"
+		if s.Persist {
+			persist = "yes"
+		}
+		fmt.Printf("%-8s %-7s %-5s %-11s %-20s %s\n",
+			id, stateText, humanAge(time.Since(s.CreatedAt)), s.Resolution, app, persist)
 	}
 	return nil
 }

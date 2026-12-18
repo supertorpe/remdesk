@@ -642,5 +642,25 @@ if (( rc == 0 )); then echo "23 exec without app exited 0" >&2; fail=1; fi
 grep -q 'needs an application command' <<<"$out" || { echo "23 missing app refusal (got: $out)" >&2; fail=1; }
 "$ROOT/remdesk" --help | grep -q 'remdesk exec' || { echo "23 usage lacks exec" >&2; fail=1; }
 
+# 24. list flag forwarding: --full/--machine ride through to the server for
+# the list verb only, and conflicting/out-of-place uses are refused.
+: > "$MOCK_LOG"
+( cd "$TMP" && ./remdesk list --full user@host ) >/dev/null 2>&1 \
+  || { echo "24 list --full failed" >&2; fail=1; }
+grep -qF 'list --full' "$MOCK_LOG" || { echo "24 --full not forwarded (got: $(cat "$MOCK_LOG"))" >&2; fail=1; }
+: > "$MOCK_LOG"
+( cd "$TMP" && ./remdesk list user@host ) >/dev/null 2>&1 \
+  || { echo "24 plain list failed" >&2; fail=1; }
+grep -qF 'list' "$MOCK_LOG" && ! grep -qF -- '--full' "$MOCK_LOG" \
+  || { echo "24 plain list must not carry --full (got: $(cat "$MOCK_LOG"))" >&2; fail=1; }
+rc=0
+out=$( cd "$TMP" && ./remdesk list --full --machine user@host 2>&1 ) || rc=$?
+if (( rc == 0 )); then echo "24 conflicting flags exited 0" >&2; fail=1; fi
+grep -q 'mutually exclusive' <<<"$out" || { echo "24 conflict refusal (got: $out)" >&2; fail=1; }
+rc=0
+out=$( cd "$TMP" && ./remdesk status --full user@host 2>&1 ) || rc=$?
+if (( rc == 0 )); then echo "24 status --full exited 0" >&2; fail=1; fi
+grep -q 'applies only to' <<<"$out" || { echo "24 out-of-place flag refusal (got: $out)" >&2; fail=1; }
+
 if [ "$fail" -ne 0 ]; then exit 1; fi
 echo "launcher harness: PASS"
