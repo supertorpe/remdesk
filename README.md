@@ -51,10 +51,11 @@ replaces the local install. Remote hosts pick up the new server binary
 automatically on their next run (the launcher uploads it when its checksum
 differs).
 
-The check hits the GitHub API at most once every six hours: the latest tag is
-cached in `~/.config/remdesk/update-check-cache` (0600) and reused until it
-expires. `REMDSK_UPDATE_CHECK=0` skips the check entirely; `remdesk update`
-always fetches fresh.
+The check hits the GitHub API at most once every six hours when it succeeds:
+the latest tag is cached in `~/.config/remdesk/update-check-cache` (0600) and
+reused until it expires; a failed fetch is never cached, so an API outage
+retries on every run. `REMDSK_UPDATE_CHECK=0` skips the check entirely;
+`remdesk update` always fetches fresh.
 
 ## Usage
 
