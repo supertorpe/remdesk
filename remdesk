@@ -606,8 +606,13 @@ trap cleanup EXIT
 trap 'on_signal' INT TERM HUP
 
 url="http://127.0.0.1:$local_port/vnc.html?autoconnect=true&resize=remote&path=websockify"
+# Emit view_only explicitly in BOTH directions: noVNC persists the setting
+# when the user toggles it in the UI, and an absent parameter would let
+# that persisted value leak into a plain launch (input silently dead).
 if (( view_only )); then
   url="$url&view_only=true"
+else
+  url="$url&view_only=false"
 fi
 # Tunnel record (#9): lets `remdesk url` reprint this URL after the tab is
 # closed, without SSH. Keyed <session-id>.<pid> so two concurrent launchers

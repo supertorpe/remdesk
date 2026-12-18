@@ -823,12 +823,16 @@ if [[ -n $rec ]]; then
   grep -q '^target=user@host$' "$rec" || { echo "29 record target wrong" >&2; fail=1; }
   grep -q '^port=15080$' "$rec" || { echo "29 record port wrong" >&2; fail=1; }
   grep -q '^url=http://127.0.0.1:15080/vnc.html' "$rec" || { echo "29 record url wrong" >&2; fail=1; }
+  # A plain launch must emit view_only=false explicitly: noVNC persists the
+  # setting when the user toggles it in the UI, and an absent parameter lets
+  # that persisted state leak into this (interactive) session.
+  grep -q '^url=.*view_only=false$' "$rec" || { echo "29 record url lacks view_only=false: $(cat "$rec")" >&2; fail=1; }
   grep -q "^pid=$recpid\$" "$rec" || { echo "29 record pid field wrong" >&2; fail=1; }
   [[ "$(stat -c '%a' "$rec")" == 600 ]] || { echo "29 record mode not 0600: $(stat -c '%a' "$rec")" >&2; fail=1; }
   [[ "$(stat -c '%a' "$tunnels")" == 700 ]] || { echo "29 tunnels dir mode not 0700" >&2; fail=1; }
   ( cd "$TMP" && HOME="$home_url" ./remdesk url user@host ) >"$TMP/out29u" 2>"$TMP/err29u" \
     || { echo "29 url failed" >&2; fail=1; }
-  [[ "$(cat "$TMP/out29u")" == "http://127.0.0.1:15080/vnc.html?autoconnect=true&resize=remote&path=websockify" ]] \
+  [[ "$(cat "$TMP/out29u")" == "http://127.0.0.1:15080/vnc.html?autoconnect=true&resize=remote&path=websockify&view_only=false" ]] \
     || { echo "29 url stdout wrong: $(cat "$TMP/out29u")" >&2; fail=1; }
   grep -q 'abc123' "$TMP/err29u" || { echo "29 url stderr does not name the session" >&2; fail=1; }
 fi
