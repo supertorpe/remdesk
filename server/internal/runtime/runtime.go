@@ -11,8 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"syscall"
+	"time"
 
 	pdruntime "github.com/coder/portabledesktop/runtime"
 	"github.com/klauspost/compress/zstd"
@@ -84,6 +86,11 @@ func Ensure() (Paths, error) {
 	binX := filepath.Join(xdir, "bin")
 	binJ := filepath.Join(jdir, "bin")
 	binS := filepath.Join(sdir, "bin")
+	// Best-effort cache GC (backlog #8): a failed prune must never fail
+	// session start, and the flock above serializes concurrent pruners.
+	_, _ = gcRuntime(cacheRoot, []string{
+		filepath.Base(xdir), filepath.Base(jdir), filepath.Base(sdir),
+	}, gcKeepRecent)
 	return Paths{
 		Xvnc:    filepath.Join(xdir, pdruntime.XvncPath), // XvncPath is archive-root-relative: "bin/Xvnc"
 		XKBDir:  filepath.Join(xdir, pdruntime.XKBDir),
@@ -91,6 +98,83 @@ func Ensure() (Paths, error) {
 		St:      filepath.Join(binS, "st"),
 		BinPath: binX + string(os.PathListSeparator) + binJ + string(os.PathListSeparator) + binS,
 	}, nil
+}
+
+// Cache-GC retention policy: the current binary's digests always survive;
+// among the remaining digest dirs the newest gcKeepRecent survive regardless
+// of age (a live session on an older version may still exec from them), and
+// anything older than gcMaxAge beyond that is reclaimed.
+const (
+	gcKeepRecent = 3
+	gcMaxAge     = 7 * 24 * time.Hour
+)
+
+// gcRuntime removes stale digest directories under <root>/runtime and returns
+// their names. keep lists digest names the current binary still references.
+// ".unpack-*" crash leftovers are removed unconditionally; non-hex entries
+// and files are never touched.
+func gcRuntime(root string, keep []string, keepRecent int) ([]string, error) {
+	rtDir := filepath.Join(root, "runtime")
+	entries, err := os.ReadDir(rtDir)
+	if err != nil {
+		return nil, err
+	}
+	keepSet := make(map[string]bool, len(keep))
+	for _, k := range keep {
+		keepSet[k] = true
+	}
+	type candidate struct {
+		name string
+		mod  time.Time
+	}
+	var others []candidate
+	var removed []string
+	for _, e := range entries {
+		name := e.Name()
+		if !e.IsDir() {
+			continue // .unpack.lock and friends stay
+		}
+		if strings.HasPrefix(name, ".unpack-") {
+			if err := os.RemoveAll(filepath.Join(rtDir, name)); err != nil {
+				return removed, err
+			}
+			removed = append(removed, name)
+			continue
+		}
+		if !isDigestName(name) || keepSet[name] {
+			continue
+		}
+		fi, err := os.Stat(filepath.Join(rtDir, name))
+		if err != nil {
+			continue
+		}
+		others = append(others, candidate{name: name, mod: fi.ModTime()})
+	}
+	// Oldest-first so the newest keepRecent are the tail of the slice.
+	sort.Slice(others, func(i, j int) bool { return others[i].mod.Before(others[j].mod) })
+	cutoff := time.Now().Add(-gcMaxAge)
+	for i, c := range others {
+		if i < len(others)-keepRecent && c.mod.Before(cutoff) {
+			if err := os.RemoveAll(filepath.Join(rtDir, c.name)); err != nil {
+				return removed, err
+			}
+			removed = append(removed, c.name)
+		}
+	}
+	return removed, nil
+}
+
+// isDigestName reports whether name is a 64-char lowercase hex sha256 digest.
+func isDigestName(name string) bool {
+	if len(name) != 64 {
+		return false
+	}
+	for _, r := range name {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 func jwmArchive(arch string) []byte {

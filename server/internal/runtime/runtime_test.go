@@ -7,8 +7,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
+
+	"remdesk/server/internal/config"
 )
 
 func makeArchive(t *testing.T, files map[string]string) []byte {
@@ -104,5 +107,149 @@ func TestEnsurePathsIncludeSt(t *testing.T) {
 	}
 	if !filepath.IsAbs(paths.St) {
 		t.Fatalf("Paths.St %q is not absolute; the supervisor execs it with a PATH that lacks BinPath", paths.St)
+	}
+}
+
+func TestGCRuntimePrunesOldDigests(t *testing.T) {
+	root := t.TempDir()
+	rt := filepath.Join(root, "runtime")
+	if err := os.MkdirAll(rt, 0700); err != nil {
+		t.Fatal(err)
+	}
+	mk := func(name string, age time.Duration) {
+		p := filepath.Join(rt, name)
+		if err := os.MkdirAll(p, 0700); err != nil {
+			t.Fatal(err)
+		}
+		when := time.Now().Add(-age)
+		if err := os.Chtimes(p, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keepD := strings.Repeat("a", 64)
+	o1 := strings.Repeat("1", 64)
+	o2 := strings.Repeat("2", 64)
+	o3 := strings.Repeat("3", 64)
+	o4 := strings.Repeat("4", 64)
+	mk(keepD, 48*time.Hour)
+	mk(o1, 30*24*time.Hour)
+	mk(o2, 20*24*time.Hour)
+	mk(o3, 10*24*time.Hour)
+	mk(o4, 5*24*time.Hour)
+	removed, err := gcRuntime(root, []string{keepD}, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Non-keep digest dirs sorted oldest-first: o1(30d) o2(20d) o3(10d) o4(5d).
+	// Only the oldest, which is also past gcMaxAge, is removed; the newest 3
+	// survive even when old (a live session on them may still exec).
+	if len(removed) != 1 || removed[0] != o1 {
+		t.Fatalf("removed = %v; want exactly [%s]", removed, o1)
+	}
+	for _, name := range []string{keepD, o2, o3, o4} {
+		if _, err := os.Stat(filepath.Join(rt, name)); err != nil {
+			t.Fatalf("%s removed but should survive: %v", name, err)
+		}
+	}
+}
+
+func TestGCRuntimeAgeGate(t *testing.T) {
+	root := t.TempDir()
+	rt := filepath.Join(root, "runtime")
+	if err := os.MkdirAll(rt, 0700); err != nil {
+		t.Fatal(err)
+	}
+	mk := func(name string, age time.Duration) {
+		p := filepath.Join(rt, name)
+		if err := os.MkdirAll(p, 0700); err != nil {
+			t.Fatal(err)
+		}
+		when := time.Now().Add(-age)
+		if err := os.Chtimes(p, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	recent := strings.Repeat("b", 64)
+	old := strings.Repeat("c", 64)
+	mk(recent, time.Hour)
+	mk(old, 30*24*time.Hour)
+	// keepRecent=0 removes nothing that is young; the 30d-old dir goes.
+	removed, err := gcRuntime(root, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(removed) != 1 || removed[0] != old {
+		t.Fatalf("removed = %v; want exactly [%s]", removed, old)
+	}
+	if _, err := os.Stat(filepath.Join(rt, recent)); err != nil {
+		t.Fatalf("recent dir removed: %v", err)
+	}
+}
+
+func TestGCRuntimeIgnoresForeignEntries(t *testing.T) {
+	root := t.TempDir()
+	rt := filepath.Join(root, "runtime")
+	if err := os.MkdirAll(rt, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(rt, "fontconfig"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rt, ".unpack.lock"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	leftover := filepath.Join(rt, ".unpack-crash123")
+	if err := os.MkdirAll(leftover, 0700); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := gcRuntime(root, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(removed) != 1 || removed[0] != ".unpack-crash123" {
+		t.Fatalf("removed = %v; want exactly the .unpack-* leftover", removed)
+	}
+	if _, err := os.Stat(filepath.Join(rt, "fontconfig")); err != nil {
+		t.Fatalf("non-hex dir touched: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(rt, ".unpack.lock")); err != nil {
+		t.Fatalf("lock file touched: %v", err)
+	}
+}
+
+func TestEnsurePrunesStaleDigests(t *testing.T) {
+	if !AvailableForTest() {
+		t.Skip("embedded archives exist for the host arch only")
+	}
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	if _, err := Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	rt := filepath.Join(config.CacheDir(), "runtime")
+	// Four distinct 64-char lowercase-hex names, all 30 days old.
+	stale := make([]string, 4)
+	for i := range stale {
+		stale[i] = strings.Repeat("e", 63) + string(rune('1'+i))
+		p := filepath.Join(rt, stale[i])
+		if err := os.MkdirAll(p, 0700); err != nil {
+			t.Fatal(err)
+		}
+		when := time.Now().Add(-30 * 24 * time.Hour)
+		if err := os.Chtimes(p, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Ensure(); err != nil {
+		t.Fatal(err)
+	}
+	gone := 0
+	for _, name := range stale {
+		if _, err := os.Stat(filepath.Join(rt, name)); os.IsNotExist(err) {
+			gone++
+		}
+	}
+	// keepRecent=3: of four stale dirs the newest three survive, one goes.
+	if gone != 1 {
+		t.Fatalf("%d of 4 stale dirs removed; want exactly 1", gone)
 	}
 }
