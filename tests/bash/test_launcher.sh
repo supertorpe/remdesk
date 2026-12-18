@@ -24,6 +24,16 @@ if [[ -n ${MOCK_SSH_FAIL:-} && $* == *"${MOCK_SSH_FAIL}"* ]]; then
   echo "ssh: connect to host ${MOCK_SSH_FAIL_HOST:-mockhost} port 22: Connection refused" >&2
   exit 255
 fi
+if [[ $1 == -N ]]; then
+  if [[ -n ${MOCK_TUNNEL_FAIL:-} ]]; then
+    echo "${MOCK_TUNNEL_MSG:-ssh: Bind returned error: Address already in use}" >&2
+    exit 255
+  fi
+  if [[ -n ${MOCK_TUNNEL_SLEEP:-} ]]; then
+    sleep "$MOCK_TUNNEL_SLEEP"
+    exit 0
+  fi
+fi
 case "$*" in
   *'printf %s "$HOME"'*) echo /home/mock ;;
   *uname\ -m*) echo aarch64 ;;
@@ -549,6 +559,48 @@ unset MOCK_SSH_FAIL
 if (( rc == 0 )); then echo "18 checksum-probe failure exited 0" >&2; fail=1; fi
 grep -q 'cannot query remote checksum' <<<"$out" || { echo "18 message missing (got: $out)" >&2; fail=1; }
 grep -q 'Connection refused' <<<"$out" || { echo "18 cause not surfaced (got: $out)" >&2; fail=1; }
+
+# 19. A tunnel that dies with a bind error names the local port and the
+# --local-port escape hatch instead of leaving a dead tab and silence.
+: > "$MOCK_LOG"
+export MOCK_TUNNEL_FAIL=1
+rc=0
+out=$( cd "$TMP" && ./remdesk user@host 2>&1 ) || rc=$?
+unset MOCK_TUNNEL_FAIL
+if (( rc == 0 )); then echo "19 dead tunnel exited 0" >&2; fail=1; fi
+if [[ -z ${out// } ]]; then echo "19 dead tunnel was silent" >&2; fail=1; fi
+grep -q 'could not be forwarded' <<<"$out" || { echo "19 missing forward-failure line (got: $out)" >&2; fail=1; }
+grep -q -- '--local-port' <<<"$out" || { echo "19 missing --local-port hint (got: $out)" >&2; fail=1; }
+
+# 20. A tunnel that dies without a bind error still explains itself.
+: > "$MOCK_LOG"
+export MOCK_TUNNEL_FAIL=1 MOCK_TUNNEL_MSG='ssh: Connection reset by peer'
+rc=0
+out=$( cd "$TMP" && ./remdesk user@host 2>&1 ) || rc=$?
+unset MOCK_TUNNEL_FAIL MOCK_TUNNEL_MSG
+if (( rc == 0 )); then echo "20 dead tunnel exited 0" >&2; fail=1; fi
+grep -q 'SSH tunnel to user@host ended' <<<"$out" || { echo "20 missing tunnel-ended line (got: $out)" >&2; fail=1; }
+grep -q 'Connection reset by peer' <<<"$out" || { echo "20 cause not surfaced (got: $out)" >&2; fail=1; }
+
+# 21. Ctrl-C on a healthy tunnel stays quiet and still stops a non-persistent
+# session: the INT trap must not trigger the tunnel-death diagnostic.
+: > "$MOCK_LOG"
+export MOCK_TUNNEL_SLEEP=3
+# `trap - INT` resets SIGINT to default in the subshell: async jobs in a
+# non-interactive shell ignore INT on entry (POSIX), and ignored-on-entry
+# signals can't be trapped, so without this reset the kill never lands.
+( trap - INT; cd "$TMP" && exec ./remdesk user@host ) >"$TMP/out21" 2>&1 &
+lp=$!
+# 1s margin: the probes are instant mocks, but a loaded CI box must still
+# have the launcher parked in `wait` before the signal lands.
+sleep 1
+kill -INT "$lp"
+rc=0
+wait "$lp" 2>/dev/null || rc=$?
+unset MOCK_TUNNEL_SLEEP
+if grep -qE 'forwarded|ended' "$TMP/out21"; then echo "21 Ctrl-C printed a tunnel message" >&2; fail=1; fi
+grep -q -- ' stop ' "$MOCK_LOG" || { echo "21 Ctrl-C did not stop the session" >&2; fail=1; }
+if (( rc == 0 )); then echo "21 Ctrl-C exited 0" >&2; fail=1; fi
 
 if [ "$fail" -ne 0 ]; then exit 1; fi
 echo "launcher harness: PASS"

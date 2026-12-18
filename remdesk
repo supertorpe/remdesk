@@ -357,9 +357,12 @@ if [[ -z $local_port ]]; then
   [[ -n $local_port ]] || die "could not find a free local port"
 fi
 
+tunnel_err="$(mktemp 2>/dev/null)" || tunnel_err=""
 ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
-    -L "$local_port:127.0.0.1:$rport" "$target" &
+    -L "$local_port:127.0.0.1:$rport" "$target" 2>"${tunnel_err:-/dev/null}" \
+    &
 tunnel_pid=$!
+tunnel_user_stop=0
 cleanup() {
   trap - EXIT INT TERM HUP
   kill "$tunnel_pid" 2>/dev/null || true
@@ -368,7 +371,11 @@ cleanup() {
     remote_cmd "$server_path" stop "$sid" >/dev/null 2>&1 || true
   fi
 }
-trap cleanup EXIT INT TERM HUP
+# INT/TERM/HUP route through a wrapper that marks an intentional stop so the
+# post-wait diagnostic below stays quiet on Ctrl-C.
+on_signal() { tunnel_user_stop=1; cleanup; }
+trap cleanup EXIT
+trap 'on_signal' INT TERM HUP
 
 url="http://127.0.0.1:$local_port/vnc.html?autoconnect=true&resize=remote&path=websockify"
 if command -v xdg-open >/dev/null 2>&1; then
@@ -381,4 +388,22 @@ else
   printf 'remdesk: open this URL in your browser:\n%s\n' "$url" >&2
 fi
 printf 'remdesk: session %s ready at %s\n' "$sid" "$url" >&2
-wait "$tunnel_pid"
+# The tunnel's end is the user's last clue about a dead tab: explain it
+# instead of exiting on ssh's status in silence.
+tunnel_rc=0
+wait "$tunnel_pid" || tunnel_rc=$?
+tunnel_detail=""
+if [[ -n $tunnel_err && -s $tunnel_err ]]; then
+  tunnel_detail="$(head -n1 -- "$tunnel_err")"
+fi
+[[ -z $tunnel_err ]] || rm -f -- "$tunnel_err"
+if (( tunnel_rc != 0 )) && (( ! tunnel_user_stop )); then
+  if [[ $tunnel_detail == *Address* || $tunnel_detail == *bind* ]]; then
+    die "local port $local_port could not be forwarded: $tunnel_detail (try --local-port PORT)"
+  elif [[ -n $tunnel_detail ]]; then
+    die "SSH tunnel to $target ended (exit $tunnel_rc): $tunnel_detail"
+  else
+    die "SSH tunnel to $target ended (exit $tunnel_rc); the connection was lost or the remote session was stopped"
+  fi
+fi
+if (( tunnel_user_stop )); then exit 130; fi
