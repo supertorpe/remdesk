@@ -216,23 +216,23 @@ func Logs(id string, follow bool) error {
 	signal.Notify(sig, os.Interrupt)
 	defer signal.Stop(sig)
 	go func() { <-sig; close(stop) }()
-	return followLog(os.Stdout, path, 500*time.Millisecond, stop)
+	// Continue from the dumped length, not from the current EOF: bytes
+	// appended between the ReadFile above and the follow's start would
+	// otherwise be silently skipped forever.
+	return followLog(os.Stdout, path, 500*time.Millisecond, int64(len(b)), stop)
 }
 
 // followLog polls path for growth and copies new bytes to w until stop is
-// closed. It starts at the current end-of-file (the caller dumps the existing
-// content first). A truncation (size < offset) restarts the read from 0.
-func followLog(w io.Writer, path string, poll time.Duration, stop <-chan struct{}) error {
+// closed. It starts reading at startOffset — the length the caller already
+// dumped — so lines appended during the dump→follow window are not lost.
+// A truncation (size < offset) restarts the read from 0.
+func followLog(w io.Writer, path string, poll time.Duration, startOffset int64, stop <-chan struct{}) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	offset := fi.Size()
+	offset := startOffset
 	buf := make([]byte, 32*1024)
 	for {
 		select {

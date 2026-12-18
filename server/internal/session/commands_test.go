@@ -426,7 +426,7 @@ func TestFollowLogEmitsGrowth(t *testing.T) {
 	var out bytes.Buffer
 	stop := make(chan struct{})
 	done := make(chan error, 1)
-	go func() { done <- followLog(&out, path, 10*time.Millisecond, stop) }()
+	go func() { done <- followLog(&out, path, 10*time.Millisecond, int64(len("first\n")), stop) }()
 	// The buffer is read only after the goroutine finishes (channel handoff),
 	// so no concurrent access happens under -race.
 	time.Sleep(50 * time.Millisecond)
@@ -454,5 +454,42 @@ func TestFollowLogEmitsGrowth(t *testing.T) {
 	}
 	if out.String() != "second\nx\n" {
 		t.Fatalf("followLog emitted %q; want \"second\\nx\\n\"", out.String())
+	}
+}
+
+// TestFollowLogContinuesFromDumpOffset pins the fix for the review-found
+// start-up race: Logs() dumps [0, len(b)) and then starts the follow, so a
+// line appended inside that dump→follow window must still be emitted — the
+// follow continues from the dumped length, never from the current EOF (which
+// would silently swallow the raced line).
+func TestFollowLogContinuesFromDumpOffset(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "log")
+	if err := os.WriteFile(path, []byte("dumped\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// The line lands in the dump→follow window: appended after the dump read
+	// would have seen "dumped\n", before the follow starts.
+	grow, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := grow.WriteString("raced\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := grow.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	go func() { done <- followLog(&out, path, 10*time.Millisecond, int64(len("dumped\n")), stop) }()
+	time.Sleep(50 * time.Millisecond)
+	close(stop)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "raced\n" {
+		t.Fatalf("followLog emitted %q; want \"raced\\n\" (raced line dropped)", out.String())
 	}
 }
