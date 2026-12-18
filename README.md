@@ -122,3 +122,23 @@ Building `linux/arm64` on an amd64 host requires binfmt/QEMU:
 
     docker run --rm --privileged tonistiigi/binfmt --install arm64
 
+## Credits
+
+remdesk embeds or vendors the following third-party software:
+
+- **Xvnc** — VNC server for X, distributed with the [coder/portabledesktop
+  runtime](https://github.com/coder/portabledesktop) (Go module pinned in
+  `go.mod`); the session's X server.
+- **JWM** — low-resource X11 window manager by Joe Wingbermuehle, v2.4.6,
+  built statically from the upstream release tarball by `Dockerfile.jwm`
+  (MIT License).
+- **st** — the suckless simple terminal, vendored unpatched at
+  `third_party/st/` (pinned commit `fdaadd5b1e1bc900769b3c38031c0a658e5cd4da`,
+  MIT/X Consortium License); the in-session terminal.
+- **noVNC** — HTML5 VNC client, v1.7.0, vendored into
+  `server/internal/webui/web/` (MPL-2.0; see the vendored `LICENSE.txt`).
+- Go modules: [klauspost/compress](https://github.com/klauspost/compress)
+  (Apache-2.0 / MIT) and
+  [coder/websocket](https://github.com/coder/websocket) (MIT), used by the
+  server's WebSocket transport.
+
