@@ -45,7 +45,7 @@ case "$*" in
     # sha256sum|awk pipeline would print: a bare sum).
     printf 'REMDSK_VERSION=%s\nREMDSK_SUM=%s\n' 'remdesk-server 0.2.0' \
       "${MOCK_REMOTE_SUM:-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}" ;;
-  *" start"*) echo 'SESSION abc123 6080' ;;
+  *" start"*) echo "SESSION ${MOCK_SID:-abc123} 6080" ;;
   *" status"*)
     if [[ -n ${MOCK_STALE:-} ]]; then
       echo "STATUS abc123 6080 ${MOCK_PERSIST:-true} stale=${MOCK_STALE}"
@@ -921,6 +921,26 @@ printf 'target=url\nport=15080\nurl=http://127.0.0.1:15080/vnc.html?autoconnect=
   || { echo "33 stop url failed: $(cat "$TMP/err33")" >&2; fail=1; }
 [[ $(cat "$TMP/out33") != *vnc.html* ]] \
   || { echo "33 stop url printed a URL — verb hijacked by url dispatch: $(cat "$TMP/out33")" >&2; fail=1; }
+
+# 34. the server-supplied sid is validated before it becomes part of a
+# local path: a traversal-shaped sid must fail the launch, never write a
+# tunnel record outside the tunnels dir (the cleanup trap would then
+# delete an arbitrary file on the user's machine).
+home_sid="$TMP/home-sid"
+mkdir -p "$home_sid"
+export MOCK_SID='../evil' MOCK_TUNNEL_SLEEP=4
+( cd "$TMP" && HOME="$home_sid" ./remdesk --local-port 15083 user@host ) >"$TMP/out34" 2>"$TMP/err34" &
+lp=$!
+esc=""
+for _ in {1..100}; do
+  esc="$(find "$home_sid/.local/state/remdesk" -maxdepth 1 -name 'evil.*' -print -quit 2>/dev/null || true)"
+  [[ -n $esc ]] && break
+  sleep 0.1
+done
+rc=0; wait "$lp" || rc=$?
+unset MOCK_SID MOCK_TUNNEL_SLEEP
+[[ $rc != 0 ]] || { echo "34 traversal sid should fail the launch" >&2; fail=1; }
+[[ -z $esc ]] || { echo "34 traversal sid escaped the tunnels dir: $esc" >&2; fail=1; }
 
 if [ "$fail" -ne 0 ]; then exit 1; fi
 echo "launcher harness: PASS"

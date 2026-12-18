@@ -545,7 +545,13 @@ else
   ((keep)) && should_stop=0 || should_stop=1
   ((keep)) && remote_cmd "$server_path" persist "$sid" >/dev/null 2>&1 || true
 fi
-[[ -n ${sid:-} && $rport =~ ^[0-9]+$ ]] || die "unexpected server response: $line"
+# sid becomes part of a local path below (the tunnel record name) and the
+# cleanup trap rm's it: enforce the hex alphabet state.NewID produces —
+# the same ruling cmd_url applies to user-supplied prefixes — so a
+# malformed or hostile server response dies here instead of writing
+# outside the state dir.
+[[ -n ${sid:-} && $sid =~ ^[0-9a-f]+$ && $rport =~ ^[0-9]+$ ]] \
+  || die "unexpected server response: $line"
 
 if [[ -z $local_port ]]; then
   for _ in {1..100}; do
