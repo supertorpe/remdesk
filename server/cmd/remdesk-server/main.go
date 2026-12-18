@@ -47,7 +47,14 @@ func main() {
 			Workdir: *workdir, Resolution: *resolution, Persist: *keep, App: app,
 		})
 	case "stop":
-		err = oneArg(cmd, args, session.Stop)
+		// No ID: stop the sole live session (server decides; see
+		// session.stopSoleLive). The launcher relies on this when
+		// --session is absent.
+		if len(args) == 0 {
+			err = session.Stop("")
+		} else {
+			err = oneArg(cmd, args, session.Stop)
+		}
 	case "list":
 		fs := flag.NewFlagSet("list", flag.ContinueOnError)
 		full := fs.Bool("full", false, "print full session ids")
@@ -119,7 +126,7 @@ func oneArg(cmd string, args []string, fn func(string) error) error {
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage:
   remdesk-server start [--workdir DIR] [--resolution WxH] [--keep] [-- APP ARG...]
-  remdesk-server stop ID
+  remdesk-server stop [ID]
   remdesk-server list [--full|--machine]
   remdesk-server status [ID]
   remdesk-server exec ID -- APP ARG...

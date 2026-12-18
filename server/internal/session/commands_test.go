@@ -258,6 +258,16 @@ func TestListEmptySaysNoSessions(t *testing.T) {
 	}
 }
 
+// Review fix: --machine must preserve the legacy contract byte-for-byte, and
+// the legacy empty output was zero bytes — "no sessions" is human-only.
+func TestListMachineEmptyOutputsNothing(t *testing.T) {
+	t.Setenv("REMDSK_STATE_DIR", t.TempDir())
+	out := captureStdout(t, func() error { return List(false, true) })
+	if out != "" {
+		t.Fatalf("List(--machine) on empty state = %q, want empty (legacy contract)", out)
+	}
+}
+
 func TestListHumanColumns(t *testing.T) {
 	t.Setenv("REMDSK_STATE_DIR", t.TempDir())
 	listFixture(t, "abcdef0123456789")

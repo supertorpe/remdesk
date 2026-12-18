@@ -256,7 +256,9 @@ func List(full, machine bool) error {
 		return err
 	}
 	if len(sessions) == 0 {
-		fmt.Println("no sessions")
+		if !machine {
+			fmt.Println("no sessions")
+		}
 		return nil
 	}
 	for _, s := range sessions {

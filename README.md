@@ -94,7 +94,7 @@ a live session (mirrors `remdesk-server exec`).
 Remote server commands (also available over SSH):
 
     remdesk-server start [--workdir DIR] [--resolution WxH] [--keep] [-- APP...]
-    remdesk-server stop ID
+    remdesk-server stop [ID]
     remdesk-server list
     remdesk-server status [ID]
     remdesk-server exec ID -- APP ARG...
