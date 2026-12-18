@@ -38,7 +38,7 @@ index fd2bd87..ac163c3 100644
  	{ TERMMOD,              XK_C,           clipcopy,       {.i =  0} },
  	{ TERMMOD,              XK_V,           clippaste,      {.i =  0} },
 diff --git a/st.c b/st.c
-index c289072..e7997db 100644
+index c289072..3846bbf 100644
 --- a/st.c
 +++ b/st.c
 @@ -130,6 +130,20 @@ typedef struct {
@@ -71,7 +71,31 @@ index c289072..e7997db 100644
  static void tclearregion(int, int, int, int);
  static void tcursor(int);
  static void tdeletechar(int);
-@@ -1047,6 +1063,11 @@ void
+@@ -421,6 +437,12 @@ tlinelen(int y)
+ void
+ selstart(int col, int row, int snap)
+ {
++	/* Scrollback (#7): selection is a live-screen feature — the
++	 * history view renders stored lines over the grid, so a
++	 * selection started here would highlight rows histdraw
++	 * overwrites and copy the wrong text on release. */
++	if (histView != 0)
++		return;
+ 	selclear();
+ 	sel.mode = SEL_EMPTY;
+ 	sel.type = SEL_REGULAR;
+@@ -440,6 +462,10 @@ selextend(int col, int row, int type, int done)
+ {
+ 	int oldey, oldex, oldsby, oldsey, oldtype;
+ 
++	/* Scrollback (#7): see selstart — no extending into the
++	 * history view. */
++	if (histView != 0)
++		return;
+ 	if (sel.mode == SEL_IDLE)
+ 		return;
+ 	if (done && sel.mode == SEL_EMPTY) {
+@@ -1047,6 +1073,11 @@ void
  tnew(int col, int row)
  {
  	term = (Term){ .c = { .attr = { .fg = defaultfg, .bg = defaultbg } } };
@@ -83,15 +107,31 @@ index c289072..e7997db 100644
  	tresize(col, row);
  	treset();
  }
-@@ -1090,6 +1111,23 @@ tscrollup(int orig, int n)
+@@ -1059,6 +1090,11 @@ tswapscreen(void)
+ 	term.line = term.alt;
+ 	term.alt = tmp;
+ 	term.mode ^= MODE_ALTSCREEN;
++	/* Scrollback (#7): the history view is a window over the normal
++	 * screen's stream. Drop it on every swap so neither the alt
++	 * screen nor RIS (treset swaps twice) inherits a scrolled-back
++	 * view; the next normal-screen draw starts live. */
++	histView = 0;
+ 	tfulldirt();
+ }
+ 
+@@ -1090,6 +1126,27 @@ tscrollup(int orig, int n)
  
  	LIMIT(n, 0, term.bot-orig+1);
  
-+	/* Scrollback (#7): deep-copy the lines this scroll pushes out of the
-+	 * visible grid — before tclearregion blanks them. The alt screen
-+	 * (less, vim, …) has its own grid and apps with mouse reporting own
-+	 * the wheel, so history stays inactive there. */
-+	if (hist != NULL && !IS_SET(MODE_ALTSCREEN) && !IS_SET(MODE_MOUSE)) {
++	/* Scrollback (#7): deep-copy the lines a full-screen scroll
++	 * (orig == 0) pushes out of the visible grid — before tclearregion
++	 * blanks them. Sub-region scrolls (orig > 0) discard within the
++	 * region, not off the top of the screen, and are not captured.
++	 * The alt screen (less, vim, …) has its own grid, and apps with
++	 * mouse reporting own the wheel — queried via xmousemode because
++	 * st.c's IS_SET reads term.mode, whose low bits are CRLF/ECHO,
++	 * not win.mode's mouse bits — so history stays inactive there. */
++	if (hist != NULL && orig == 0 && !IS_SET(MODE_ALTSCREEN) && !xmousemode()) {
 +		for (i = orig; i < orig + n; i++)
 +			histpush(term.line[i], term.col);
 +		if (histView > 0) {
@@ -107,7 +147,7 @@ index c289072..e7997db 100644
  	tclearregion(0, orig, term.col-1, orig+n-1);
  	tsetdirt(orig+n, term.bot);
  
-@@ -2678,6 +2716,112 @@ drawregion(int x1, int y1, int x2, int y2)
+@@ -2678,6 +2735,116 @@ drawregion(int x1, int y1, int x2, int y2)
  	}
  }
  
@@ -130,20 +170,24 @@ index c289072..e7997db 100644
 +
 +/* Scroll the history view: positive n scrolls back into history,
 + * negative n returns toward the live view. On the alt screen history
-+ * scroll is inactive and the wheel's legacy behavior is preserved: the
-+ * \031/\005 control bytes plain wheel used to send (less & friends
-+ * scroll with them). With empty history, wheel-up is a no-op. */
++ * scroll is inactive — even with history disabled — and the wheel's
++ * legacy behavior is preserved: the \031/\005 control bytes plain
++ * wheel used to send (less & friends scroll with them). On the
++ * normal screen with empty history, the wheel is a no-op. */
 +void
 +histScroll(const Arg *arg)
 +{
 +	int n = arg->i;
 +
-+	if (hist == NULL)
-+		return;
++	/* Alt screen before the history check: the wheel's legacy
++	 * behavior must survive histsize == 0 (hist == NULL) too —
++	 * less & friends scroll with \031/\005. */
 +	if (IS_SET(MODE_ALTSCREEN)) {
 +		ttywrite(n > 0 ? "\031" : "\005", 1, 1);
 +		return;
 +	}
++	if (hist == NULL)
++		return;
 +	if (histLen == 0 || n == 0)
 +		return;
 +	n = histView + n;
@@ -220,7 +264,7 @@ index c289072..e7997db 100644
  void
  draw(void)
  {
-@@ -2686,6 +2830,14 @@ draw(void)
+@@ -2686,6 +2853,14 @@ draw(void)
  	if (!xstartdraw())
  		return;
  
@@ -259,3 +303,32 @@ index fd3b0d8..00b0745 100644
  extern char *utmp;
  extern char *scroll;
  extern char *stty_args;
+diff --git a/win.h b/win.h
+index 6de960d..9504335 100644
+--- a/win.h
++++ b/win.h
+@@ -35,6 +35,7 @@ void xseticontitle(char *);
+ void xsettitle(char *);
+ int xsetcursor(int);
+ void xsetmode(int, unsigned int);
++int xmousemode(void);
+ void xsetpointermotion(int);
+ void xsetsel(char *);
+ int xstartdraw(void);
+diff --git a/x.c b/x.c
+index 76f572d..07a07c4 100644
+--- a/x.c
++++ b/x.c
+@@ -1743,6 +1743,12 @@ xsetmode(int set, unsigned int flags)
+ 		redraw();
+ }
+ 
++int
++xmousemode(void)
++{
++	return (win.mode & MODE_MOUSE) != 0;
++}
++
+ int
+ xsetcursor(int cursor)
+ {
