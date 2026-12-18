@@ -20,6 +20,10 @@ export REMDSK_CONFIG="$TMP/cfg"
 cat > "$TMP/bin/ssh" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$MOCK_LOG"
+if [[ -n ${MOCK_SSH_FAIL:-} && $* == *"${MOCK_SSH_FAIL}"* ]]; then
+  echo "ssh: connect to host ${MOCK_SSH_FAIL_HOST:-mockhost} port 22: Connection refused" >&2
+  exit 255
+fi
 case "$*" in
   *'printf %s "$HOME"'*) echo /home/mock ;;
   *uname\ -m*) echo aarch64 ;;
@@ -512,6 +516,39 @@ if grep -qF '/tmp/srv;bin' "$MOCK_LOG"; then
   echo "15 raw server-path form reached a remote command" >&2; fail=1
 fi
 grep -qF '/tmp/srv\;bin' "$MOCK_LOG" || { echo "15 escaped server-path form absent from remote commands" >&2; fail=1; }
+
+# 16. An SSH failure before session start must not be silent. Verified bug:
+# `./remdesk stop <unreachable-host>` exited 255 with zero output — an
+# unguarded probe pipeline under set -euo pipefail plus 2>/dev/null.
+: > "$MOCK_LOG"
+export MOCK_SSH_FAIL='printf %s' MOCK_SSH_FAIL_HOST=deadhost
+rc=0
+out=$( cd "$TMP" && ./remdesk stop --session abc123 user@deadhost 2>&1 ) || rc=$?
+unset MOCK_SSH_FAIL MOCK_SSH_FAIL_HOST
+if (( rc == 0 )); then echo "16 ssh failure exited 0" >&2; fail=1; fi
+if [[ -z ${out// } ]]; then echo "16 ssh failure was silent" >&2; fail=1; fi
+grep -q 'deadhost' <<<"$out" || { echo "16 target not named (got: $out)" >&2; fail=1; }
+grep -q 'Connection refused' <<<"$out" || { echo "16 ssh cause not surfaced (got: $out)" >&2; fail=1; }
+
+# 17. The arch probe surfaces the ssh cause, not just "cannot query".
+: > "$MOCK_LOG"
+export MOCK_SSH_FAIL='uname -m'
+rc=0
+out=$( cd "$TMP" && ./remdesk user@host 2>&1 ) || rc=$?
+unset MOCK_SSH_FAIL
+if (( rc == 0 )); then echo "17 arch-probe failure exited 0" >&2; fail=1; fi
+grep -q 'cannot query remote architecture' <<<"$out" || { echo "17 message missing (got: $out)" >&2; fail=1; }
+grep -q 'Connection refused' <<<"$out" || { echo "17 cause not surfaced (got: $out)" >&2; fail=1; }
+
+# 18. The remote-checksum probe surfaces the ssh cause too.
+: > "$MOCK_LOG"
+export MOCK_SSH_FAIL='sha256sum'
+rc=0
+out=$( cd "$TMP" && ./remdesk user@host 2>&1 ) || rc=$?
+unset MOCK_SSH_FAIL
+if (( rc == 0 )); then echo "18 checksum-probe failure exited 0" >&2; fail=1; fi
+grep -q 'cannot query remote checksum' <<<"$out" || { echo "18 message missing (got: $out)" >&2; fail=1; }
+grep -q 'Connection refused' <<<"$out" || { echo "18 cause not surfaced (got: $out)" >&2; fail=1; }
 
 if [ "$fail" -ne 0 ]; then exit 1; fi
 echo "launcher harness: PASS"

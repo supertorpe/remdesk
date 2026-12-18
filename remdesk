@@ -22,6 +22,38 @@ else
 fi
 
 die() { printf 'remdesk: %s\n' "$*" >&2; exit 1; }
+
+# ssh_probe runs one remote probe over ssh. CR-stripped stdout lands in
+# SSH_PROBE_OUT, stderr in SSH_PROBE_ERR, and ssh's exit status becomes the
+# function's return. Call sites MUST guard the call (`|| die_ssh ...`): an
+# unguarded x="$(ssh ... 2>/dev/null | tr ...)" under `set -euo pipefail`
+# exits 255 with no output — the verified silent-death bug.
+SSH_PROBE_OUT=""
+SSH_PROBE_ERR=""
+ssh_probe() { # $1: ssh target; $2: remote command
+  local target="$1" err rc=0
+  err="$(mktemp 2>/dev/null)" || err=""
+  if [[ -n $err ]]; then
+    SSH_PROBE_OUT="$(ssh "$target" "$2" 2>"$err" | tr -d '\r')" || rc=$?
+    SSH_PROBE_ERR="$(cat -- "$err" 2>/dev/null || true)"
+    rm -f -- "$err"
+  else
+    SSH_PROBE_OUT="$(ssh "$target" "$2" 2>/dev/null | tr -d '\r')" || rc=$?
+    SSH_PROBE_ERR=""
+  fi
+  return "$rc"
+}
+
+# die_ssh turns the last failed ssh_probe into an actionable message.
+die_ssh() { # $1: context phrase; reads global $target and $SSH_PROBE_ERR
+  local detail=""
+  detail="${SSH_PROBE_ERR%%$'\n'*}"
+  if [[ -n $detail ]]; then
+    die "$1: ssh to $target failed: $detail"
+  fi
+  die "$1: ssh to $target produced no error output"
+}
+
 usage() {
   cat <<'EOF'
 usage:
@@ -225,9 +257,9 @@ update_check
 # Expand a leading ~ with the remote user's HOME: %q escapes ~, so leaving it
 # unexpanded would break remote command execution and the upload in equal measure.
 if [[ $server_path == '~' || $server_path == '~/'* ]]; then
-  remote_home="$(ssh "$target" 'printf %s "$HOME"' 2>/dev/null | tr -d '\r')"
-  [[ -n $remote_home ]] || die "cannot resolve remote HOME"
-  server_path="$remote_home/${server_path#'~'/}"
+  ssh_probe "$target" 'printf %s "$HOME"' || die_ssh "cannot resolve remote HOME"
+  [[ -n $SSH_PROBE_OUT ]] || die "cannot resolve remote HOME (empty response from $target)"
+  server_path="$SSH_PROBE_OUT/${server_path#'~'/}"
 fi
 printf -v qserver '%q' "$server_path"
 
@@ -248,7 +280,8 @@ case "$cmd" in
 esac
 
 # Select the local binary for the REMOTE architecture.
-remote_arch="$(ssh "$target" 'uname -m' 2>/dev/null | tr -d '\r')" || die "cannot query remote architecture"
+ssh_probe "$target" 'uname -m' || die_ssh "cannot query remote architecture"
+remote_arch="$SSH_PROBE_OUT"
 case "$remote_arch" in
   x86_64|amd64) arch=amd64 ;;
   aarch64|arm64) arch=arm64 ;;
@@ -258,7 +291,11 @@ local_bin="${REMDSK_SERVER_BIN:-$SCRIPT_DIR/dist/remdesk-server-linux-$arch}"
 [[ -f $local_bin ]] || die "missing $local_bin (run 'make build' for linux-$arch)"
 [[ -x $local_bin ]] || chmod +x "$local_bin"
 remote_ver="$(remote_cmd "$server_path" version 2>/dev/null || true)"
-remote_sum="$(ssh "$target" "sha256sum $qserver 2>/dev/null | awk '{print \$1}'" | tr -d '\r')"
+# The remote 2>/dev/null stays (a missing remote file is the normal first-run
+# path); ssh's own stderr is captured for die_ssh.
+ssh_probe "$target" "sha256sum $qserver 2>/dev/null | awk '{print \$1}'" \
+  || die_ssh "cannot query remote checksum"
+remote_sum="$SSH_PROBE_OUT"
 local_sum="$(sha256sum "$local_bin" | awk '{print $1}')"
 if ((update)) || [[ -z $remote_ver ]] || [[ $remote_sum != "$local_sum" ]]; then
   # The transfer does not create remote parent directories; a fresh account
