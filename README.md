@@ -85,7 +85,9 @@ With `--keep`, the session and its apps survive disconnect; reconnect with
 `--session ID`. Without it, the session is stopped when the local command exits.
 `remdesk stop [user@]host` stops the session: with `--session ID` (or a
 unique id prefix) that one; without it, the only live session — several live
-sessions are listed and refused instead.
+sessions are listed and refused instead. On reconnect, `--workdir` and
+`--resolution` do not apply to the existing session; the launcher warns
+instead of dropping them silently.
 `remdesk exec [user@]host --session ID -- APP ARG...` spawns another app into
 a live session (mirrors `remdesk-server exec`).
 

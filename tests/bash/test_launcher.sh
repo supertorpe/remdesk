@@ -676,5 +676,20 @@ grep -qE 'remdesk-server stop( |$)' "$MOCK_LOG" \
   || { echo "25 stop --session failed" >&2; fail=1; }
 grep -qF 'stop abc123' "$MOCK_LOG" || { echo "25 stop --session not forwarded (got: $(cat "$MOCK_LOG"))" >&2; fail=1; }
 
+# 26. reconnect ignore-warnings: --workdir/--resolution alongside --session
+# warn on stderr, but the reconnect proceeds (exit 0, mock status is live).
+rc=0
+out=$( cd "$TMP" && ./remdesk --session abc123 --workdir /home/u user@host 2>&1 ) || rc=$?
+(( rc == 0 )) || { echo "26 reconnect with --workdir failed (rc=$rc, got: $out)" >&2; fail=1; }
+grep -q 'ignored when reconnecting' <<<"$out" || { echo "26 workdir warning missing (got: $out)" >&2; fail=1; }
+rc=0
+out=$( cd "$TMP" && ./remdesk --resolution 800x600 --session abc123 user@host 2>&1 ) || rc=$?
+(( rc == 0 )) || { echo "26 reconnect with --resolution failed (rc=$rc, got: $out)" >&2; fail=1; }
+grep -q 'ignored when reconnecting' <<<"$out" || { echo "26 resolution warning missing (got: $out)" >&2; fail=1; }
+rc=0
+out=$( cd "$TMP" && ./remdesk --session abc123 user@host 2>&1 ) || rc=$?
+(( rc == 0 )) || { echo "26 plain reconnect failed (rc=$rc, got: $out)" >&2; fail=1; }
+! grep -q 'ignored when reconnecting' <<<"$out" || { echo "26 plain reconnect must not warn (got: $out)" >&2; fail=1; }
+
 if [ "$fail" -ne 0 ]; then exit 1; fi
 echo "launcher harness: PASS"
