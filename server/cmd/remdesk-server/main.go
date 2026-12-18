@@ -63,7 +63,16 @@ func main() {
 			err = session.Exec(args[0], args[2:])
 		}
 	case "logs":
-		err = oneArg(cmd, args, session.Logs)
+		fs := flag.NewFlagSet("logs", flag.ContinueOnError)
+		follow := fs.Bool("f", false, "follow log growth")
+		if e := fs.Parse(args); e != nil {
+			os.Exit(2)
+		}
+		if fs.NArg() != 1 {
+			err = fmt.Errorf("usage: remdesk-server logs [-f] ID")
+		} else {
+			err = session.Logs(fs.Arg(0), *follow)
+		}
 	case "persist":
 		err = oneArg(cmd, args, session.Persist)
 	case "version":
@@ -104,7 +113,7 @@ func usage() {
   remdesk-server list
   remdesk-server status [ID]
   remdesk-server exec ID -- APP ARG...
-  remdesk-server logs ID
+  remdesk-server logs [-f] ID
   remdesk-server persist ID
   remdesk-server version
 

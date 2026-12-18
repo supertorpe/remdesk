@@ -382,3 +382,77 @@ func TestStatusFallbackStaleWhenSupervisorDead(t *testing.T) {
 		t.Fatalf("Status fallback for a dead supervisor = %q; want stale=true", out)
 	}
 }
+
+func TestLogsDumpsWholeFile(t *testing.T) {
+	t.Setenv("REMDSK_STATE_DIR", t.TempDir())
+	logPath := state.LogPath("logsplain")
+	if err := os.MkdirAll(filepath.Dir(logPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(logPath, []byte("line1\nline2\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	oldOut := os.Stdout
+	r, w, _ := os.Pipe()
+	os.Stdout = w
+	err := Logs("logsplain", false)
+	_ = w.Close()
+	out, _ := io.ReadAll(r)
+	os.Stdout = oldOut
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != "line1\nline2\n" {
+		t.Fatalf("Logs(dump) = %q", out)
+	}
+}
+
+func TestLogsMissingErrorsWithAndWithoutFollow(t *testing.T) {
+	t.Setenv("REMDSK_STATE_DIR", t.TempDir())
+	if err := Logs("nosuchlog", false); err == nil {
+		t.Fatal("Logs(dump) on a missing log returned nil")
+	}
+	if err := Logs("nosuchlog", true); err == nil {
+		t.Fatal("Logs(follow) on a missing log returned nil")
+	}
+}
+
+func TestFollowLogEmitsGrowth(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "log")
+	if err := os.WriteFile(path, []byte("first\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	stop := make(chan struct{})
+	done := make(chan error, 1)
+	go func() { done <- followLog(&out, path, 10*time.Millisecond, stop) }()
+	// The buffer is read only after the goroutine finishes (channel handoff),
+	// so no concurrent access happens under -race.
+	time.Sleep(50 * time.Millisecond)
+	// Growth is an append, not a WriteFile: WriteFile truncates first, and a
+	// poll landing in the truncate window would see size 0 and (correctly for
+	// followLog) replay from offset 0 — a flake, not the behavior under test.
+	grow, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := grow.WriteString("second\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := grow.Close(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if err := os.WriteFile(path, []byte("x\n"), 0600); err != nil {
+		t.Fatal(err) // truncation: followLog must replay from offset 0
+	}
+	time.Sleep(80 * time.Millisecond)
+	close(stop)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if out.String() != "second\nx\n" {
+		t.Fatalf("followLog emitted %q; want \"second\\nx\\n\"", out.String())
+	}
+}

@@ -3,7 +3,9 @@ package session
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
+	"os/signal"
 	"time"
 
 	"remdesk/server/internal/config"
@@ -195,13 +197,70 @@ func Exec(id string, argv []string) error {
 	return nil
 }
 
-func Logs(id string) error {
-	b, err := os.ReadFile(state.LogPath(id))
+// Logs prints the session log. With follow=true it keeps polling for growth
+// until SIGINT (remdesk-server logs -f ID).
+func Logs(id string, follow bool) error {
+	path := state.LogPath(id)
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return err
 	}
-	_, err = os.Stdout.Write(b)
-	return err
+	if _, err := os.Stdout.Write(b); err != nil {
+		return err
+	}
+	if !follow {
+		return nil
+	}
+	stop := make(chan struct{})
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt)
+	defer signal.Stop(sig)
+	go func() { <-sig; close(stop) }()
+	return followLog(os.Stdout, path, 500*time.Millisecond, stop)
+}
+
+// followLog polls path for growth and copies new bytes to w until stop is
+// closed. It starts at the current end-of-file (the caller dumps the existing
+// content first). A truncation (size < offset) restarts the read from 0.
+func followLog(w io.Writer, path string, poll time.Duration, stop <-chan struct{}) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	offset := fi.Size()
+	buf := make([]byte, 32*1024)
+	for {
+		select {
+		case <-stop:
+			return nil
+		case <-time.After(poll):
+		}
+		fi, err := f.Stat()
+		if err != nil {
+			return err
+		}
+		if fi.Size() < offset {
+			offset = 0 // truncated and rewritten: replay from the start
+		}
+		if fi.Size() == offset {
+			continue
+		}
+		n, rerr := f.ReadAt(buf, offset)
+		if n > 0 {
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				return werr
+			}
+		}
+		if rerr != nil && rerr != io.EOF {
+			return rerr
+		}
+		offset += int64(n)
+	}
 }
 
 func Persist(id string) error {
