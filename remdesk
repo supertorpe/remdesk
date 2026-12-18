@@ -102,10 +102,13 @@ EOF
 # the launch path writes — purely local: no SSH, no session side effects.
 # stdout carries ONLY the chosen URL (machine-readable); context goes to
 # stderr. Records with dead pids are pruned on read; the launcher's cleanup
-# trap removes its own record on exit.
+# trap removes its own record on exit. Liveness is kill -0 on the recorded
+# pid: a SIGKILLed launcher whose pid is later reused by an unrelated
+# process can keep its stale record alive until that process exits
+# (accepted residual risk — worst case `url` reprints a dead URL).
 cmd_url() {
   local tunnels="${XDG_STATE_HOME:-$HOME/.local/state}/remdesk/tunnels"
-  local want_target="" want_session="" open=0 f sid pid target url mtime
+  local want_target="" want_session="" open=0 f sid pid target url mtime content
   local best_mtime=-1 best_sid="" best_target="" best_url=""
   local others=""
 
@@ -133,12 +136,16 @@ cmd_url() {
       continue
     fi
     target="" url=""
+    # Slurp instead of `done < "$f"`: the owning launcher may exit between
+    # the -f check above and this read, and a failed redirect on the
+    # compound would abort the whole script under set -e.
+    content="$(cat -- "$f" 2>/dev/null)" || continue
     while IFS='=' read -r k v; do
       case "$k" in
         target) target="$v" ;;
         url) url="$v" ;;
       esac
-    done < "$f"
+    done <<< "$content"
     [[ -n $url ]] || continue
     if [[ -n $want_session && $sid != "$want_session"* ]]; then
       continue
@@ -148,8 +155,16 @@ cmd_url() {
       # recovery user does not remember — compare host portions.
       [[ ${target#*@} == "${want_target#*@}" ]] || continue
     fi
-    mtime="$(stat -c %Y -- "$f" 2>/dev/null || echo 0)"
-    if (( mtime > best_mtime )); then
+    # Sub-second recency: stat -c %Y truncates to whole seconds, so two
+    # records written in the same second tie and glob order decides the
+    # winner — find's %T@ keeps the fractional part.
+    mtime="$(find "$f" -maxdepth 0 -printf '%T@\n' 2>/dev/null || echo 0)"
+    if [[ $best_mtime == -1 ]] || awk "BEGIN{exit !($mtime > $best_mtime)}"; then
+      # Evicting the current best must not lose it: every matching live
+      # session belongs on the stderr context line.
+      if [[ -n $best_url ]]; then
+        others+="${others:+, }$best_sid@$best_target"
+      fi
       best_mtime=$mtime; best_sid="$sid"; best_target="$target"; best_url="$url"
     else
       others+="${others:+, }$sid@$target"

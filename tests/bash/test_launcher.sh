@@ -942,5 +942,46 @@ unset MOCK_SID MOCK_TUNNEL_SLEEP
 [[ $rc != 0 ]] || { echo "34 traversal sid should fail the launch" >&2; fail=1; }
 [[ -z $esc ]] || { echo "34 traversal sid escaped the tunnels dir: $esc" >&2; fail=1; }
 
+# 35a. cmd_url completeness: when a newer record evicts the current best,
+# the evicted session must still be reported on stderr (the others line is
+# how a user with several live sessions identifies which one they got).
+home_ev="$TMP/home-evict"
+mkdir -p "$home_ev/.local/state/remdesk/tunnels"
+printf 'target=host\nport=15080\nurl=http://127.0.0.1:15080/vnc.html?old\npid=%s\n' "$$" \
+  > "$home_ev/.local/state/remdesk/tunnels/aaa111.$$"
+printf 'target=host\nport=15081\nurl=http://127.0.0.1:15081/vnc.html?new\npid=%s\n' "$$" \
+  > "$home_ev/.local/state/remdesk/tunnels/zzz222.$$"
+# aaa sorts first in the glob; zzz is a whole second newer, so it evicts aaa.
+touch -d '2026-12-19 00:00:01' "$home_ev/.local/state/remdesk/tunnels/aaa111.$$"
+touch -d '2026-12-19 00:00:02' "$home_ev/.local/state/remdesk/tunnels/zzz222.$$"
+( cd "$TMP" && HOME="$home_ev" ./remdesk url ) >"$TMP/out35a" 2>"$TMP/err35a" \
+  || { echo "35a url failed: $(cat "$TMP/err35a")" >&2; fail=1; }
+[[ "$(cat "$TMP/out35a")" == "http://127.0.0.1:15081/vnc.html?new" ]] \
+  || { echo "35a url stdout wrong: $(cat "$TMP/out35a")" >&2; fail=1; }
+grep -q 'other live session' "$TMP/err35a" \
+  || { echo "35a no others line — evicted best dropped: $(cat "$TMP/err35a")" >&2; fail=1; }
+grep -q 'aaa111' "$TMP/err35a" \
+  || { echo "35a others does not name the evicted best: $(cat "$TMP/err35a")" >&2; fail=1; }
+
+# 35b. cmd_url recency: records written in the same wall-clock second are
+# ordered by sub-second mtime — the winner must be the genuinely newest,
+# not the glob-first.
+home_multi="$TMP/home-multi"
+mkdir -p "$home_multi/.local/state/remdesk/tunnels"
+printf 'target=host\nport=15080\nurl=http://127.0.0.1:15080/vnc.html?old\npid=%s\n' "$$" \
+  > "$home_multi/.local/state/remdesk/tunnels/aaa111.$$"
+printf 'target=host\nport=15081\nurl=http://127.0.0.1:15081/vnc.html?new\npid=%s\n' "$$" \
+  > "$home_multi/.local/state/remdesk/tunnels/zzz222.$$"
+# aaa sorts first in the glob but is the OLDER record: same whole second,
+# sub-second mtimes distinguish them.
+touch -d '2026-12-19 00:00:00.100000000' "$home_multi/.local/state/remdesk/tunnels/aaa111.$$"
+touch -d '2026-12-19 00:00:00.200000000' "$home_multi/.local/state/remdesk/tunnels/zzz222.$$"
+( cd "$TMP" && HOME="$home_multi" ./remdesk url ) >"$TMP/out35" 2>"$TMP/err35" \
+  || { echo "35b url failed: $(cat "$TMP/err35")" >&2; fail=1; }
+[[ "$(cat "$TMP/out35")" == "http://127.0.0.1:15081/vnc.html?new" ]] \
+  || { echo "35b url stdout wrong (same-second tie must go by sub-second recency): $(cat "$TMP/out35")" >&2; fail=1; }
+grep -q 'aaa111' "$TMP/err35" \
+  || { echo "35b others does not name the runner-up: $(cat "$TMP/err35")" >&2; fail=1; }
+
 if [ "$fail" -ne 0 ]; then exit 1; fi
 echo "launcher harness: PASS"
