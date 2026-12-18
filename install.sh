@@ -27,7 +27,9 @@ version="${version#v}"
 tmp="$(mktemp -d)"
 trap 'rm -rf -- "$tmp"' EXIT
 
-curl -fsS --max-time 120 -o "$tmp/remdesk-$version.tar.gz" \
+# -L follows GitHub's 302 redirect for release assets; without it curl
+# writes an empty file to -o and still exits 0 (-f only fails on 4xx/5xx).
+curl -fsSL --max-time 120 -o "$tmp/remdesk-$version.tar.gz" \
   "https://github.com/$REPO/releases/download/v$version/remdesk-$version.tar.gz"
 tar -xzf "$tmp/remdesk-$version.tar.gz" -C "$tmp"
 ( cd "$tmp/remdesk-$version" && sha256sum -c sha256sums.txt >/dev/null ) || {

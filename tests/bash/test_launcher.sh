@@ -54,13 +54,32 @@ EOF
 cat > "$TMP/bin/curl" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >>"$MOCK_LOG"
-prev=""; out=""
-for a in "$@"; do [[ $prev == -o ]] && out=$a; prev=$a; done
+prev=""; out=""; loc=0
+for a in "$@"; do
+  [[ $prev == -o ]] && out=$a
+  case $a in
+    --location|-L) loc=1 ;;
+    -[!-]?*) [[ ${a#-} == *L* ]] && loc=1 ;;
+  esac
+  prev=$a
+done
 if [[ ${MOCK_API_FAIL:-} == 1 ]]; then
   case $* in *releases/latest*) exit 22 ;; esac
 fi
 case $* in
   *releases/latest*) printf '{"tag_name": "%s"}\n' "${MOCK_LATEST_TAG:-v0.0.0}" ;;
+  *releases/download/*)
+    # GitHub answers asset URLs with a 302 and an empty body. curl without
+    # -L writes nothing to -o and still exits 0 (-f only fails on 4xx/5xx),
+    # so the extractor then chokes on a zero-byte "tarball". The stub must
+    # reproduce that trap or the download bug slips through unnoticed.
+    if (( loc )); then
+      if [[ -n $out && -n ${MOCK_ASSET_DIR:-} ]]; then
+        cp "$MOCK_ASSET_DIR/$(basename "$out")" "$out"
+      fi
+    else
+      if [[ -n $out ]]; then : > "$out"; fi
+    fi ;;
   *) if [[ -n $out && -n ${MOCK_ASSET_DIR:-} ]]; then
        cp "$MOCK_ASSET_DIR/$(basename "$out")" "$out"
      fi ;;

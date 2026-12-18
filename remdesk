@@ -153,7 +153,9 @@ update_run() {
   # from breaking the trap string — an unbalanced quote there would make bash
   # abort the trap with a parse error and run no cleanup at all.
   trap "rm -rf -- $(printf '%q' "$tmp") $(printf '%q' "$stage")" EXIT
-  curl -fsS --max-time 120 -o "$tmp/remdesk-$latest.tar.gz" \
+  # -L follows GitHub's 302 redirect for release assets; without it curl
+  # writes an empty file to -o and still exits 0 (-f only fails on 4xx/5xx).
+  curl -fsSL --max-time 120 -o "$tmp/remdesk-$latest.tar.gz" \
     "$base/remdesk-$latest.tar.gz" || die "download failed: $base/remdesk-$latest.tar.gz"
   tar -xzf "$tmp/remdesk-$latest.tar.gz" -C "$tmp" || die "extract failed"
   ( cd "$tmp/remdesk-$latest" && sha256sum -c sha256sums.txt >/dev/null ) \
