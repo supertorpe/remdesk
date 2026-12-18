@@ -325,6 +325,11 @@ func shellQuote(argv []string) string {
 	return strings.Join(parts, " ")
 }
 
+// wmBackground is the calm dark-slate desktop color (#6): the JWM build
+// disables every image loader and Xvnc's -background accepts only "none",
+// so JWM's own solid <Background> is the only in-bundle wallpaper path.
+const wmBackground = "#232830"
+
 func ensureWMConfig(s *state.Session, paths runtime.Paths) (string, error) {
 	userConf := filepath.Join(os.Getenv("HOME"), ".jwmrc")
 	if _, err := os.Stat(userConf); err == nil {
@@ -336,6 +341,12 @@ func ensureWMConfig(s *state.Session, paths runtime.Paths) (string, error) {
 	// JWM resolves it through its own PATH, which includes the runtime
 	// BinPath — and its -f font argument carries a space. Explicit apps
 	// render their full argv, quoted the same way.
+	//
+	// The config also carries the #6 desktop chrome: a solid background,
+	// an always-visible bottom tray (a "Menu" button popping this root
+	// menu, plus a task list), and the root menu on right-click too
+	// (onroot="13"). PlaceMaximizedClient subtracts tray bounds, so the
+	// maximized terminal yields the tray strip.
 	term := shellQuote(s.InitialApp)
 	maximize := ""
 	if len(s.InitialApp) > 0 && s.InitialApp[0] == paths.St {
@@ -350,13 +361,20 @@ func ensureWMConfig(s *state.Session, paths runtime.Paths) (string, error) {
 `
 	}
 	body := fmt.Sprintf(`<JWM>
-  <RootMenu onroot="1" height="24">
+  <Background type="solid">%s</Background>
+  <RootMenu onroot="13" height="24">
     <Program label="Terminal">%s</Program>
     <Restart label="Restart JWM"/>
     <Exit label="Exit JWM" confirm="false"/>
   </RootMenu>
-%s</JWM>
-`, term, maximize)
+%s  <Tray x="0" y="-1" autohide="off" height="24">
+    <TrayButton label="Menu">root:1</TrayButton>
+    <TaskList/>
+  </Tray>
+  <TrayStyle parent="*" justify="center"/>
+  <TaskListStyle maxwidth="200"/>
+</JWM>
+`, wmBackground, term, maximize)
 	path := state.ConfigPath(s.ID)
 	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
 		return "", err

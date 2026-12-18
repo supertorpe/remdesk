@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -511,6 +512,39 @@ func TestWMConfigRendersInitialApp(t *testing.T) {
 		}
 		if path != userConf {
 			t.Fatalf("ensureWMConfig = %q, want user config %q", path, userConf)
+		}
+	})
+
+	// #6: minute one is self-explanatory — a calm solid background, an
+	// always-visible bottom tray whose "Menu" button pops the root menu,
+	// and the root menu also on right-click (onroot="13"). Structure only;
+	// styling values are tunable.
+	t.Run("desktop chrome renders background tray and right-click root menu", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		s := &state.Session{ID: "wm-chrome", InitialApp: []string{stPath, "-f", "fixed"}}
+		path, err := ensureWMConfig(s, runtime.Paths{St: stPath})
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{
+			`<Background type="solid">`,
+			`onroot="13"`,
+			`<Tray`,
+			`autohide="off"`,
+			`<TrayButton label="Menu">root:1</TrayButton>`,
+			`<TaskList`,
+		} {
+			if !strings.Contains(string(body), want) {
+				t.Fatalf("JWM config does not render desktop chrome %q:\n%s", want, body)
+			}
+		}
+		// The solid background must carry a hex color.
+		if !regexp.MustCompile(`<Background type="solid">#[0-9a-fA-F]{6}</Background>`).MatchString(string(body)) {
+			t.Fatalf("JWM background is not a solid hex color:\n%s", body)
 		}
 	})
 }
