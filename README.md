@@ -51,6 +51,11 @@ replaces the local install. Remote hosts pick up the new server binary
 automatically on their next run (the launcher uploads it when its checksum
 differs).
 
+The check hits the GitHub API at most once every six hours: the latest tag is
+cached in `~/.config/remdesk/update-check-cache` (0600) and reused until it
+expires. `REMDSK_UPDATE_CHECK=0` skips the check entirely; `remdesk update`
+always fetches fresh.
+
 ## Usage
 
     ./remdesk user@host
@@ -66,6 +71,13 @@ differs).
 
 Options: `--workdir`, `--resolution`, `--local-port`, `--keep`, `--session`,
 `--server-path`, `--update`, `--help`, `--version`.
+
+While a session starts, remdesk prints one line per phase to stderr —
+`connecting to <target>...`, `checking remote host...`, (when an upload is
+needed) `uploading remdesk-server to <target>`, `starting session...`,
+`establishing SSH tunnel...`, `opening browser...` — and finishes with
+`session <ID> ready at <URL>`. On `--session` reconnects, the starting line
+becomes `reconnecting to session <ID>...`.
 
 Session ids may be abbreviated to any unique prefix of 3 or more characters
 for `stop`, `status`, `logs`, `exec`, and `persist`; an ambiguous prefix
