@@ -2,7 +2,7 @@
 # remdesk - local launcher for a remote Go remdesk-server desktop session.
 set -euo pipefail
 
-VERSION_FALLBACK="0.2.0"
+VERSION_FALLBACK="0.2.1"
 
 # Resolve symlinks portably: an installed launcher invoked through the
 # ~/.local/bin/remdesk symlink must still find its own directory (and dist/).
