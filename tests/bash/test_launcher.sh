@@ -796,5 +796,119 @@ if grep -q 'remdesk: starting session...' "$TMP/err28b"; then
   echo "28 reconnect claimed starting session" >&2; fail=1
 fi
 
+# 29. Tunnel record: a live launch records the session URL under the
+# local state dir; `remdesk url` reprints it (URL on stdout only, the
+# chosen session named on stderr) and the record is removed when the
+# launcher exits. MOCK_TUNNEL_SLEEP keeps the mock tunnel (and thus the
+# launcher) alive long enough to inspect.
+home_url="$TMP/home-url"
+mkdir -p "$home_url"
+tunnels="$home_url/.local/state/remdesk/tunnels"
+export MOCK_TUNNEL_SLEEP=4
+( cd "$TMP" && HOME="$home_url" ./remdesk --local-port 15080 user@host ) >"$TMP/out29" 2>"$TMP/err29" &
+lp=$!
+rec=""
+for _ in {1..100}; do
+  rec="$(find "$tunnels" -maxdepth 1 -name 'abc123.*' -print -quit 2>/dev/null || true)"
+  [[ -n $rec ]] && break
+  sleep 0.1
+done
+[[ -n $rec ]] || { echo "29 no tunnel record appeared under $tunnels" >&2; fail=1; }
+if [[ -n $rec ]]; then
+  recpid="${rec##*.}"
+  [[ $rec == "$tunnels/abc123."* && $recpid =~ ^[0-9]+$ ]] \
+    || { echo "29 record name wrong: $rec" >&2; fail=1; }
+  kill -0 "$recpid" 2>/dev/null \
+    || { echo "29 record pid is not the live launcher pid: $recpid" >&2; fail=1; }
+  grep -q '^target=user@host$' "$rec" || { echo "29 record target wrong" >&2; fail=1; }
+  grep -q '^port=15080$' "$rec" || { echo "29 record port wrong" >&2; fail=1; }
+  grep -q '^url=http://127.0.0.1:15080/vnc.html' "$rec" || { echo "29 record url wrong" >&2; fail=1; }
+  grep -q "^pid=$recpid\$" "$rec" || { echo "29 record pid field wrong" >&2; fail=1; }
+  [[ "$(stat -c '%a' "$rec")" == 600 ]] || { echo "29 record mode not 0600: $(stat -c '%a' "$rec")" >&2; fail=1; }
+  [[ "$(stat -c '%a' "$tunnels")" == 700 ]] || { echo "29 tunnels dir mode not 0700" >&2; fail=1; }
+  ( cd "$TMP" && HOME="$home_url" ./remdesk url user@host ) >"$TMP/out29u" 2>"$TMP/err29u" \
+    || { echo "29 url failed" >&2; fail=1; }
+  [[ "$(cat "$TMP/out29u")" == "http://127.0.0.1:15080/vnc.html?autoconnect=true&resize=remote&path=websockify" ]] \
+    || { echo "29 url stdout wrong: $(cat "$TMP/out29u")" >&2; fail=1; }
+  grep -q 'abc123' "$TMP/err29u" || { echo "29 url stderr does not name the session" >&2; fail=1; }
+fi
+wait "$lp" || true
+[[ -z "$(find "$tunnels" -maxdepth 1 -name 'abc123.*' -print -quit 2>/dev/null)" ]] \
+  || { echo "29 record survived launcher exit" >&2; fail=1; }
+unset MOCK_TUNNEL_SLEEP
+
+# 30. --view-only: the recorded URL carries view_only=true, on start and
+# on reconnect alike (both flow through the one URL construction site).
+home_vo="$TMP/home-vo"
+mkdir -p "$home_vo"
+export MOCK_TUNNEL_SLEEP=4
+( cd "$TMP" && HOME="$home_vo" ./remdesk --local-port 15081 --view-only user@host ) >"$TMP/out30" 2>"$TMP/err30" &
+lp=$!
+rec=""
+for _ in {1..100}; do
+  rec="$(find "$home_vo/.local/state/remdesk/tunnels" -maxdepth 1 -name 'abc123.*' -print -quit 2>/dev/null || true)"
+  [[ -n $rec ]] && break
+  sleep 0.1
+done
+[[ -n $rec ]] || { echo "30 no tunnel record appeared" >&2; fail=1; }
+if [[ -n $rec ]]; then
+  grep -q '^url=.*view_only=true' "$rec" || { echo "30 record url lacks view_only=true: $(cat "$rec")" >&2; fail=1; }
+fi
+wait "$lp" || true
+rec=""
+export MOCK_TUNNEL_SLEEP=4 MOCK_PERSIST=true
+( cd "$TMP" && HOME="$home_vo" ./remdesk --local-port 15082 --session abc123 --view-only user@host ) >"$TMP/out30b" 2>"$TMP/err30b" &
+lp=$!
+for _ in {1..100}; do
+  rec="$(find "$home_vo/.local/state/remdesk/tunnels" -maxdepth 1 -name 'abc123.*' -print -quit 2>/dev/null || true)"
+  [[ -n $rec ]] && break
+  sleep 0.1
+done
+[[ -n $rec ]] || { echo "30b no tunnel record on reconnect" >&2; fail=1; }
+if [[ -n $rec ]]; then
+  grep -q '^port=15082$' "$rec" || { echo "30b record port wrong" >&2; fail=1; }
+  grep -q '^url=.*view_only=true' "$rec" || { echo "30b reconnect url lacks view_only=true" >&2; fail=1; }
+fi
+wait "$lp" || true
+unset MOCK_TUNNEL_SLEEP MOCK_PERSIST
+
+# 31. url with no live records: dead-pid records are pruned on read and
+# the command fails with a friendly error and empty stdout.
+home_none="$TMP/home-none"
+mkdir -p "$home_none/.local/state/remdesk/tunnels"
+sleep 0.05 & deadpid=$!
+wait "$deadpid" 2>/dev/null || true
+printf 'target=user@host\nport=15090\nurl=http://127.0.0.1:15090/vnc.html\npid=%s\n' "$deadpid" \
+  > "$home_none/.local/state/remdesk/tunnels/def456.$deadpid"
+( cd "$TMP" && HOME="$home_none" ./remdesk url ) >"$TMP/out31" 2>"$TMP/err31" \
+  && { echo "31 url should fail with no live records" >&2; fail=1; }
+[[ ! -s $TMP/out31 ]] || { echo "31 url wrote stdout on failure: $(cat "$TMP/out31")" >&2; fail=1; }
+grep -qi 'no live session' "$TMP/err31" || { echo "31 error message wrong: $(cat "$TMP/err31")" >&2; fail=1; }
+[[ ! -e "$home_none/.local/state/remdesk/tunnels/def456.$deadpid" ]] \
+  || { echo "31 dead record not pruned" >&2; fail=1; }
+
+# 32. url filtering: forgiving target match (user@ stored, bare host
+# asked — the tab-closed recovery user may not remember the connect
+# form), --session hex-prefix match, non-hex --session rejected.
+home_f="$TMP/home-filter"
+mkdir -p "$home_f/.local/state/remdesk/tunnels"
+printf 'target=user@host\nport=15080\nurl=http://127.0.0.1:15080/vnc.html?autoconnect=true\npid=%s\n' "$$" \
+  > "$home_f/.local/state/remdesk/tunnels/abc123def456.$$"
+printf 'target=other\nport=15081\nurl=http://127.0.0.1:15081/vnc.html?autoconnect=true\npid=%s\n' "$$" \
+  > "$home_f/.local/state/remdesk/tunnels/999888777.$$"
+( cd "$TMP" && HOME="$home_f" ./remdesk url host ) >"$TMP/out32a" 2>"$TMP/err32a" \
+  || { echo "32a forgiving target match failed: $(cat "$TMP/err32a")" >&2; fail=1; }
+[[ "$(cat "$TMP/out32a")" == "http://127.0.0.1:15080/vnc.html?autoconnect=true" ]] \
+  || { echo "32a url stdout wrong: $(cat "$TMP/out32a")" >&2; fail=1; }
+( cd "$TMP" && HOME="$home_f" ./remdesk url --session abc ) >"$TMP/out32b" 2>/dev/null \
+  || { echo "32b session prefix match failed" >&2; fail=1; }
+[[ "$(cat "$TMP/out32b")" == "http://127.0.0.1:15080/vnc.html?autoconnect=true" ]] \
+  || { echo "32b url stdout wrong: $(cat "$TMP/out32b")" >&2; fail=1; }
+( cd "$TMP" && HOME="$home_f" ./remdesk url --session '../etc' ) >"$TMP/out32c" 2>"$TMP/err32c" \
+  && { echo "32c non-hex --session should be rejected" >&2; fail=1; }
+( cd "$TMP" && HOME="$home_f" ./remdesk url nosuchhost ) >"$TMP/out32d" 2>"$TMP/err32d" \
+  && { echo "32d unknown target should fail" >&2; fail=1; }
+[[ ! -s $TMP/out32d ]] || { echo "32d url wrote stdout on failure" >&2; fail=1; }
+
 if [ "$fail" -ne 0 ]; then exit 1; fi
 echo "launcher harness: PASS"

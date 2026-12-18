@@ -62,6 +62,7 @@ usage:
   remdesk list [user@]host
   remdesk status [user@]host
   remdesk exec [user@]host --session ID -- APP ARG...
+  remdesk url [user@]host [--session ID] [--open]
   remdesk update
   remdesk --help
   remdesk --version
@@ -74,6 +75,16 @@ options:
   --session ID        reconnect to an existing session
   --server-path PATH  remote path of remdesk-server
   --update            force upload of the remote executable
+  --view-only         connect without sending input (demo mode; a
+                      client-side convenience, not a security boundary.
+                      The URL is loopback-only: remote viewers need
+                      their own tunnel.)
+
+url notes:
+  `remdesk url` is purely local: it reprints the URL of a live session
+  from a tunnel record (no SSH, no session side effects). With no
+  filters it prints the newest live session's URL; a leading user@ on
+  the target is optional (bare host matches user@host and vice versa).
 
 environment:
   REMDSK_UPDATE_CHECK=0   skip the update check for this run
@@ -85,6 +96,83 @@ note: list and status are not read-only: they first prune stale
       sessions, killing their recorded process groups and deleting
       their metadata and sockets (session logs are kept for diagnosis).
 EOF
+}
+
+# cmd_url reprints the URL of a live session from the local tunnel record
+# the launch path writes — purely local: no SSH, no session side effects.
+# stdout carries ONLY the chosen URL (machine-readable); context goes to
+# stderr. Records with dead pids are pruned on read; the launcher's cleanup
+# trap removes its own record on exit.
+cmd_url() {
+  local tunnels="${XDG_STATE_HOME:-$HOME/.local/state}/remdesk/tunnels"
+  local want_target="" want_session="" open=0 f sid pid target url mtime
+  local best_mtime=-1 best_sid="" best_target="" best_url=""
+  local others=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --session) [[ $# -ge 2 ]] || die "--session needs a value"; want_session="$2"; shift 2 ;;
+      --open) open=1; shift ;;
+      --*) die "unknown option: $1" ;;
+      *) [[ -z $want_target ]] || die "unexpected argument: $1"; want_target="$1"; shift ;;
+    esac
+  done
+  # Session ids are hex (state.NewID's alphabet): validate before any
+  # comparison so user input never becomes a glob or a path.
+  [[ -z $want_session || $want_session =~ ^[0-9a-f]+$ ]] \
+    || die "--session must be a hex session id prefix"
+  [[ -d $tunnels ]] || die "no live session URL recorded ($tunnels is empty)"
+
+  for f in "$tunnels"/*; do
+    [[ -f $f ]] || continue
+    pid="${f##*.}"
+    sid="$(basename -- "$f")"; sid="${sid%%.*}"
+    [[ $pid =~ ^[0-9]+$ ]] || continue
+    if ! kill -0 "$pid" 2>/dev/null; then
+      rm -f -- "$f"
+      continue
+    fi
+    target="" url=""
+    while IFS='=' read -r k v; do
+      case "$k" in
+        target) target="$v" ;;
+        url) url="$v" ;;
+      esac
+    done < "$f"
+    [[ -n $url ]] || continue
+    if [[ -n $want_session && $sid != "$want_session"* ]]; then
+      continue
+    fi
+    if [[ -n $want_target && $target != "$want_target" ]]; then
+      # Forgiving match: the connect form may have carried a user@ the
+      # recovery user does not remember — compare host portions.
+      [[ ${target#*@} == "${want_target#*@}" ]] || continue
+    fi
+    mtime="$(stat -c %Y -- "$f" 2>/dev/null || echo 0)"
+    if (( mtime > best_mtime )); then
+      best_mtime=$mtime; best_sid="$sid"; best_target="$target"; best_url="$url"
+    else
+      others+="${others:+, }$sid@$target"
+    fi
+  done
+
+  [[ -n $best_url ]] || die "no live session URL recorded for your filters"
+
+  printf '%s\n' "$best_url"
+  printf 'remdesk: session %s@%s\n' "$best_sid" "$best_target" >&2
+  [[ -z $others ]] || printf 'remdesk: other live session(s): %s\n' "$others" >&2
+
+  if (( open )); then
+    if command -v xdg-open >/dev/null 2>&1; then
+      xdg-open "$best_url" >/dev/null 2>&1 &
+    elif command -v gio >/dev/null 2>&1; then
+      gio open "$best_url" >/dev/null 2>&1 &
+    elif command -v open >/dev/null 2>&1; then
+      open "$best_url" >/dev/null 2>&1 &
+    else
+      printf 'remdesk: no opener found; open the URL above manually\n' >&2
+    fi
+  fi
 }
 
 # Fail with a friendly message instead of a raw command-not-found deep in the
@@ -255,11 +343,20 @@ cmd=""
   stop|list|status|update|exec) cmd="$1"; shift ;;
 esac
 
+# `url` is purely local (no target, no SSH): dispatch before the target-
+# required validation below.
+if [[ ${1:-} == url ]]; then
+  shift
+  cmd_url "$@"
+  exit 0
+fi
+
 target=""
 workdir=""
 resolution="1600x900"
 local_port=""
 keep=0
+view_only=0
 session_id=""
 server_path="~/.remdesk/remdesk-server"
 update=0
@@ -274,6 +371,7 @@ while [[ $# -gt 0 ]]; do
     --session) [[ $# -ge 2 ]] || die "--session needs a value"; session_id="$2"; shift 2 ;;
     --server-path) [[ $# -ge 2 ]] || die "--server-path needs a value"; server_path="$2"; shift 2 ;;
     --keep) keep=1; shift ;;
+    --view-only) view_only=1; shift ;;
     --update) update=1; shift ;;
     --full|--machine)
       [[ $cmd == list ]] || die "$1 applies only to: remdesk list"
@@ -466,10 +564,14 @@ ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
     &
 tunnel_pid=$!
 tunnel_user_stop=0
+tunnel_record=""
 cleanup() {
   trap - EXIT INT TERM HUP
   kill "$tunnel_pid" 2>/dev/null || true
   wait "$tunnel_pid" 2>/dev/null || true
+  if [[ -n $tunnel_record ]]; then
+    rm -f -- "$tunnel_record" 2>/dev/null || true
+  fi
   if ((should_stop)); then
     remote_cmd "$server_path" stop "$sid" >/dev/null 2>&1 || true
   fi
@@ -481,6 +583,21 @@ trap cleanup EXIT
 trap 'on_signal' INT TERM HUP
 
 url="http://127.0.0.1:$local_port/vnc.html?autoconnect=true&resize=remote&path=websockify"
+if (( view_only )); then
+  url="$url&view_only=true"
+fi
+# Tunnel record (#9): lets `remdesk url` reprint this URL after the tab is
+# closed, without SSH. Keyed <session-id>.<pid> so two concurrent launchers
+# reconnecting to one session each own their own file (a shared name would
+# let one cleanup trap delete the other's live record). The cleanup trap
+# removes it; a SIGKILLed launcher leaves a stale record that `url`
+# prunes on read. A failed write must not fail the launch.
+tunnels_dir="${XDG_STATE_HOME:-$HOME/.local/state}/remdesk/tunnels"
+if mkdir -p -- "$tunnels_dir" 2>/dev/null && chmod 0700 -- "$tunnels_dir" 2>/dev/null; then
+  tunnel_record="$tunnels_dir/$sid.$$"
+  ( umask 077; printf 'target=%s\nport=%s\nurl=%s\npid=%s\n' \
+      "$target" "$local_port" "$url" "$$" > "$tunnel_record" ) || tunnel_record=""
+fi
 opener=()
 if command -v xdg-open >/dev/null 2>&1; then
   opener=(xdg-open "$url")
