@@ -271,12 +271,37 @@ preflight_tools
 # Opt-in update check (installed copies only; silent on any failure).
 update_check
 
+# Batch 1 of the remote probes, one ssh round trip: the remote HOME (only
+# when a leading ~ in --server-path needs expanding) and the remote
+# architecture (only on the launch path, which picks the local binary by
+# it). list/status/stop/exec keep their probe-free shape beyond the HOME
+# expansion they already do. Marker lines keep the values parseable.
+is_launch=1
+case $cmd in list|status|stop|exec) is_launch=0 ;; esac
+b1_cmd=""
+if [[ $server_path == '~' || $server_path == '~/'* ]]; then
+  b1_cmd="printf 'REMDSK_HOME=%s\\n' \"\$HOME\""
+fi
+if ((is_launch)); then
+  [[ -z $b1_cmd ]] || b1_cmd+='; '
+  b1_cmd+="printf 'REMDSK_ARCH=%s\\n' \"\$(uname -m)\""
+fi
+if [[ -n $b1_cmd ]]; then
+  ssh_probe "$target" "$b1_cmd" || die_ssh "cannot query remote host"
+fi
+rem_home=""; rem_arch=""
+while IFS= read -r ln; do
+  case $ln in
+    REMDSK_HOME=*) rem_home="${ln#REMDSK_HOME=}";;
+    REMDSK_ARCH=*) rem_arch="${ln#REMDSK_ARCH=}";;
+  esac
+done <<<"$SSH_PROBE_OUT"
+
 # Expand a leading ~ with the remote user's HOME: %q escapes ~, so leaving it
 # unexpanded would break remote command execution and the upload in equal measure.
 if [[ $server_path == '~' || $server_path == '~/'* ]]; then
-  ssh_probe "$target" 'printf %s "$HOME"' || die_ssh "cannot resolve remote HOME"
-  [[ -n $SSH_PROBE_OUT ]] || die "cannot resolve remote HOME (empty response from $target)"
-  server_path="$SSH_PROBE_OUT/${server_path#'~'/}"
+  [[ -n $rem_home ]] || die "cannot resolve remote HOME (empty response from $target)"
+  server_path="$rem_home/${server_path#'~'/}"
 fi
 printf -v qserver '%q' "$server_path"
 
@@ -303,9 +328,8 @@ case "$cmd" in
     ;;
 esac
 
-# Select the local binary for the REMOTE architecture.
-ssh_probe "$target" 'uname -m' || die_ssh "cannot query remote architecture"
-remote_arch="$SSH_PROBE_OUT"
+# Select the local binary for the REMOTE architecture (batch 1 above).
+remote_arch="$rem_arch"
 case "$remote_arch" in
   x86_64|amd64) arch=amd64 ;;
   aarch64|arm64) arch=arm64 ;;
@@ -314,12 +338,19 @@ esac
 local_bin="${REMDSK_SERVER_BIN:-$SCRIPT_DIR/dist/remdesk-server-linux-$arch}"
 [[ -f $local_bin ]] || die "missing $local_bin (run 'make build' for linux-$arch)"
 [[ -x $local_bin ]] || chmod +x "$local_bin"
-remote_ver="$(remote_cmd "$server_path" version 2>/dev/null || true)"
-# The remote 2>/dev/null stays (a missing remote file is the normal first-run
-# path); ssh's own stderr is captured for die_ssh.
-ssh_probe "$target" "sha256sum $qserver 2>/dev/null | awk '{print \$1}'" \
-  || die_ssh "cannot query remote checksum"
-remote_sum="$SSH_PROBE_OUT"
+# Batch 2 of the remote probes, one ssh round trip: the remote server
+# version and its checksum. The remote 2>/dev/null stays per command (a
+# missing remote file is the normal first-run path and must not fail the
+# batch); ssh-level failures die once with the batch context.
+b2_cmd="printf 'REMDSK_VERSION=%s\\n' \"\$( $qserver version 2>/dev/null )\"; printf 'REMDSK_SUM=%s\\n' \"\$( sha256sum $qserver 2>/dev/null | awk '{print \$1}' )\""
+ssh_probe "$target" "$b2_cmd" || die_ssh "cannot query remote server state"
+remote_ver=""; remote_sum=""
+while IFS= read -r ln; do
+  case $ln in
+    REMDSK_VERSION=*) remote_ver="${ln#REMDSK_VERSION=}";;
+    REMDSK_SUM=*) remote_sum="${ln#REMDSK_SUM=}";;
+  esac
+done <<<"$SSH_PROBE_OUT"
 local_sum="$(sha256sum "$local_bin" | awk '{print $1}')"
 if ((update)) || [[ -z $remote_ver ]] || [[ $remote_sum != "$local_sum" ]]; then
   # The transfer does not create remote parent directories; a fresh account

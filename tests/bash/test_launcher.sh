@@ -35,11 +35,16 @@ if [[ $1 == -N ]]; then
   fi
 fi
 case "$*" in
-  *'printf %s "$HOME"'*) echo /home/mock ;;
-  *uname\ -m*) echo aarch64 ;;
-  *" version"*) echo 'remdesk-server 0.2.0' ;;
-  *sha256sum*)
-    if [[ -n ${MOCK_REMOTE_SUM:-} ]]; then echo "$MOCK_REMOTE_SUM"; else echo 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  /x'; fi ;;
+  *REMDSK_HOME=*|*REMDSK_ARCH=*)
+    # Batch 1: remote HOME (only requested when the command asks for it) and
+    # remote arch. Bare values, one marker per line.
+    if [[ $* == *REMDSK_HOME=* ]]; then printf 'REMDSK_HOME=%s\n' /home/mock; fi
+    if [[ $* == *REMDSK_ARCH=* ]]; then printf 'REMDSK_ARCH=%s\n' aarch64; fi ;;
+  *REMDSK_VERSION=*|*REMDSK_SUM=*)
+    # Batch 2: remote server version + checksum (what the remote
+    # sha256sum|awk pipeline would print: a bare sum).
+    printf 'REMDSK_VERSION=%s\nREMDSK_SUM=%s\n' 'remdesk-server 0.2.0' \
+      "${MOCK_REMOTE_SUM:-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}" ;;
   *" start"*) echo 'SESSION abc123 6080' ;;
   *" status"*)
     if [[ -n ${MOCK_STALE:-} ]]; then
@@ -531,7 +536,7 @@ grep -qF '/tmp/srv\;bin' "$MOCK_LOG" || { echo "15 escaped server-path form abse
 # `./remdesk stop <unreachable-host>` exited 255 with zero output — an
 # unguarded probe pipeline under set -euo pipefail plus 2>/dev/null.
 : > "$MOCK_LOG"
-export MOCK_SSH_FAIL='printf %s' MOCK_SSH_FAIL_HOST=deadhost
+export MOCK_SSH_FAIL='REMDSK_HOME=' MOCK_SSH_FAIL_HOST=deadhost
 rc=0
 out=$( cd "$TMP" && ./remdesk stop --session abc123 user@deadhost 2>&1 ) || rc=$?
 unset MOCK_SSH_FAIL MOCK_SSH_FAIL_HOST
@@ -540,24 +545,26 @@ if [[ -z ${out// } ]]; then echo "16 ssh failure was silent" >&2; fail=1; fi
 grep -q 'deadhost' <<<"$out" || { echo "16 target not named (got: $out)" >&2; fail=1; }
 grep -q 'Connection refused' <<<"$out" || { echo "16 ssh cause not surfaced (got: $out)" >&2; fail=1; }
 
-# 17. The arch probe surfaces the ssh cause, not just "cannot query".
+# 17. The batch-1 probe (HOME+arch) surfaces the ssh cause, not just "cannot
+# query". MOCK_SSH_FAIL='uname -m' matches the batched command.
 : > "$MOCK_LOG"
 export MOCK_SSH_FAIL='uname -m'
 rc=0
 out=$( cd "$TMP" && ./remdesk user@host 2>&1 ) || rc=$?
 unset MOCK_SSH_FAIL
 if (( rc == 0 )); then echo "17 arch-probe failure exited 0" >&2; fail=1; fi
-grep -q 'cannot query remote architecture' <<<"$out" || { echo "17 message missing (got: $out)" >&2; fail=1; }
+grep -q 'cannot query remote host' <<<"$out" || { echo "17 message missing (got: $out)" >&2; fail=1; }
 grep -q 'Connection refused' <<<"$out" || { echo "17 cause not surfaced (got: $out)" >&2; fail=1; }
 
-# 18. The remote-checksum probe surfaces the ssh cause too.
+# 18. The batch-2 probe (version+checksum) surfaces the ssh cause too.
+# MOCK_SSH_FAIL='sha256sum' matches the batched command.
 : > "$MOCK_LOG"
 export MOCK_SSH_FAIL='sha256sum'
 rc=0
 out=$( cd "$TMP" && ./remdesk user@host 2>&1 ) || rc=$?
 unset MOCK_SSH_FAIL
 if (( rc == 0 )); then echo "18 checksum-probe failure exited 0" >&2; fail=1; fi
-grep -q 'cannot query remote checksum' <<<"$out" || { echo "18 message missing (got: $out)" >&2; fail=1; }
+grep -q 'cannot query remote server state' <<<"$out" || { echo "18 message missing (got: $out)" >&2; fail=1; }
 grep -q 'Connection refused' <<<"$out" || { echo "18 cause not surfaced (got: $out)" >&2; fail=1; }
 
 # 19. A tunnel that dies with a bind error names the local port and the
@@ -690,6 +697,14 @@ rc=0
 out=$( cd "$TMP" && ./remdesk --session abc123 user@host 2>&1 ) || rc=$?
 (( rc == 0 )) || { echo "26 plain reconnect failed (rc=$rc, got: $out)" >&2; fail=1; }
 ! grep -q 'ignored when reconnecting' <<<"$out" || { echo "26 plain reconnect must not warn (got: $out)" >&2; fail=1; }
+
+# 27. Probe batching: HOME/arch/version/sum ride two marker-separated ssh
+# calls, not four single-shot probes.
+: > "$MOCK_LOG"
+( cd "$TMP" && ./remdesk user@host ) >"$TMP/out27" 2>&1 || { echo "27 run failed"; cat "$TMP/out27"; fail=1; }
+for m in 'REMDSK_HOME=' 'REMDSK_ARCH=' 'REMDSK_VERSION=' 'REMDSK_SUM='; do
+  grep -q -F "$m" "$MOCK_LOG" || { echo "27 batch marker missing: $m" >&2; fail=1; }
+done
 
 if [ "$fail" -ne 0 ]; then exit 1; fi
 echo "launcher harness: PASS"
