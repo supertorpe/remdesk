@@ -1,0 +1,345 @@
+#!/usr/bin/env bash
+# remdesk - local launcher for a remote Go remdesk-server desktop session.
+set -euo pipefail
+
+VERSION_FALLBACK="0.2.0"
+
+# Resolve symlinks portably: an installed launcher invoked through the
+# ~/.local/bin/remdesk symlink must still find its own directory (and dist/).
+_src="${BASH_SOURCE[0]}"
+while [[ -L $_src ]]; do
+  _dst="$(readlink "$_src")"
+  [[ $_dst == /* ]] || _dst="$(dirname -- "$_src")/$_dst"
+  _src="$_dst"
+done
+SCRIPT_DIR="$(cd -- "$(dirname -- "$_src")" && pwd)"
+unset _src _dst
+
+if [[ -f $SCRIPT_DIR/VERSION ]]; then
+  VERSION="$(head -n1 "$SCRIPT_DIR/VERSION")"
+else
+  VERSION="$VERSION_FALLBACK"
+fi
+
+die() { printf 'remdesk: %s\n' "$*" >&2; exit 1; }
+usage() {
+  cat <<'EOF'
+usage:
+  remdesk [OPTIONS] [user@]host [-- APP ARG...]
+  remdesk stop [user@]host [--session ID]
+  remdesk list [user@]host
+  remdesk status [user@]host
+  remdesk update
+  remdesk --help
+  remdesk --version
+
+options:
+  --workdir DIR       absolute remote working directory (default: remote home)
+  --resolution WxH    display resolution (default: 1600x900)
+  --local-port PORT   local forwarding port (default: auto)
+  --keep              keep the remote session after disconnect
+  --session ID        reconnect to an existing session
+  --server-path PATH  remote path of remdesk-server
+  --update            force upload of the remote executable
+
+environment:
+  REMDSK_UPDATE_CHECK=0   skip the update check for this run
+  REMDSK_CONFIG           config file (default: ~/.config/remdesk/config)
+  REMDSK_SERVER_BIN       local remdesk-server binary to upload (default: dist/remdesk-server-linux-<remote-arch>)
+  REMDSK_STATE_DIR        remote state directory override (applied on the remote host; default: ~/.local/state/remdesk)
+
+note: list and status are not read-only: they first prune stale
+      sessions, killing their recorded process groups and deleting
+      their metadata and sockets (session logs are kept for diagnosis).
+EOF
+}
+
+CONFIG_FILE="${REMDSK_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/remdesk/config}"
+
+update_config_get() {
+  local v=""
+  if [[ -f $CONFIG_FILE ]]; then
+    v="$(sed -n 's/^AUTOUPDATE=//p' "$CONFIG_FILE" | tail -n1)"
+  fi
+  case $v in yes|no) printf '%s\n' "$v" ;; esac
+}
+
+update_config_set() {
+  # Never fatal, never noisy: an unwritable config dir must not break the
+  # session run or leak shell errors to stderr; the preference just goes
+  # unpersisted and will be re-asked next run.
+  mkdir -p -- "$(dirname -- "$CONFIG_FILE")" 2>/dev/null || return 0
+  # 2>/dev/null must precede the file redirection: bash reports a failed
+  # redirection on the stderr in effect at that point.
+  printf 'AUTOUPDATE=%s\n' "$1" 2>/dev/null > "$CONFIG_FILE" || return 0
+}
+
+github_latest_tag() { # $1: curl --max-time seconds
+  curl -fsS --max-time "$1" \
+    "https://api.github.com/repos/supertorpe/remdesk/releases/latest" |
+    sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+}
+
+version_newer() { # $1 candidate, $2 current; exit 0 iff $1 > $2
+  local min
+  min="$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)"
+  [[ $min == "$2" && $1 != "$2" ]]
+}
+
+update_prompt() {
+  if [[ -t 0 ]]; then
+    printf 'remdesk: Check for remdesk updates on every run? [Y/n] ' >&2
+    local reply=""
+    read -r reply || true
+    case $reply in
+      n|N|no|NO) update_config_set no; printf 'no\n' ;;
+      *) update_config_set yes; printf 'yes\n' ;;
+    esac
+  else
+    update_config_set yes
+    printf 'yes\n'
+  fi
+}
+
+update_check() {
+  [[ -f $SCRIPT_DIR/VERSION ]] || return 0
+  [[ ${REMDSK_UPDATE_CHECK:-1} != 0 ]] || return 0
+  command -v curl >/dev/null 2>&1 || return 0
+  local pref
+  pref="$(update_config_get)"
+  [[ -n $pref ]] || pref="$(update_prompt)"
+  [[ $pref == yes ]] || return 0
+  local latest
+  latest="$(github_latest_tag 2 2>/dev/null)" || latest=""
+  latest="${latest#v}"
+  [[ -n $latest ]] || return 0
+  if version_newer "$latest" "$VERSION"; then
+    printf 'remdesk: %s available — run '\''remdesk update'\'' to upgrade\n' "$latest" >&2
+  fi
+  return 0
+}
+
+update_run() {
+  [[ -f $SCRIPT_DIR/VERSION ]] || die "not an installed copy (run install.sh)"
+  # Best-effort single-writer lock: two concurrent updates would race on the
+  # mv swaps. Best-effort because flock may be absent or the install dir
+  # read-only; the update then proceeds as before. The exec is guarded by an
+  # if (exempt from set -e) with stderr silenced via a brace group: a failed
+  # open (e.g. root-owned lock file) must not kill the update with a raw
+  # redirection error, and 2>/dev/null must wrap the group, not trail the
+  # redirection, or the error leaks to the original stderr.
+  local lock="$SCRIPT_DIR/.remdesk-update.lock"
+  if command -v flock >/dev/null 2>&1 && [[ -w $SCRIPT_DIR ]]; then
+    if { exec 9>"$lock"; } 2>/dev/null; then
+      flock -n 9 || die "another update is already in progress"
+    fi
+  fi
+  local latest
+  latest="$(github_latest_tag 10)" || latest=""
+  [[ -n $latest ]] || die "cannot query latest release"
+  latest="${latest#v}"
+  if ! version_newer "$latest" "$VERSION"; then
+    printf 'remdesk: already up to date (%s)\n' "$VERSION"
+    return 0
+  fi
+  local base="https://github.com/supertorpe/remdesk/releases/download/v$latest"
+  local tmp stage
+  tmp="$(mktemp -d)"
+  stage="$SCRIPT_DIR/.remdesk-update.$$"
+  # $tmp/$stage are local to this function: interpolate them into the trap
+  # now, or the EXIT trap would fire with unset variables under set -u. The
+  # stage dir is included so a mid-swap failure cannot leave it behind.
+  # printf %q escaping keeps a single quote in SCRIPT_DIR (e.g. /home/o'brien)
+  # from breaking the trap string — an unbalanced quote there would make bash
+  # abort the trap with a parse error and run no cleanup at all.
+  trap "rm -rf -- $(printf '%q' "$tmp") $(printf '%q' "$stage")" EXIT
+  curl -fsS --max-time 120 -o "$tmp/remdesk-$latest.tar.gz" \
+    "$base/remdesk-$latest.tar.gz" || die "download failed: $base/remdesk-$latest.tar.gz"
+  tar -xzf "$tmp/remdesk-$latest.tar.gz" -C "$tmp" || die "extract failed"
+  ( cd "$tmp/remdesk-$latest" && sha256sum -c sha256sums.txt >/dev/null ) \
+    || die "checksum verification failed; install untouched"
+  mkdir -p "$stage/dist"
+  cp -- "$tmp/remdesk-$latest/remdesk" "$stage/remdesk"
+  cp -- "$tmp/remdesk-$latest/VERSION" "$stage/VERSION"
+  cp -- "$tmp/remdesk-$latest/dist/remdesk-server-linux-amd64" "$stage/dist/"
+  cp -- "$tmp/remdesk-$latest/dist/remdesk-server-linux-arm64" "$stage/dist/"
+  chmod 0755 "$stage/remdesk" "$stage/dist/"*
+  # mv within the same filesystem swaps each file atomically; the running
+  # script keeps executing from its old inode.
+  mv -f -- "$stage/remdesk" "$SCRIPT_DIR/remdesk"
+  mv -f -- "$stage/VERSION" "$SCRIPT_DIR/VERSION"
+  mv -f -- "$stage/dist/remdesk-server-linux-amd64" "$SCRIPT_DIR/dist/remdesk-server-linux-amd64"
+  mv -f -- "$stage/dist/remdesk-server-linux-arm64" "$SCRIPT_DIR/dist/remdesk-server-linux-arm64"
+  rm -rf -- "$stage"
+  printf 'remdesk: updated to %s\n' "$latest"
+}
+
+cmd=""
+[[ $# -gt 0 ]] && case "$1" in
+  stop|list|status|update) cmd="$1"; shift ;;
+esac
+
+target=""
+workdir=""
+resolution="1600x900"
+local_port=""
+keep=0
+session_id=""
+server_path="~/.remdesk/remdesk-server"
+update=0
+app=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --workdir) [[ $# -ge 2 ]] || die "--workdir needs a value"; workdir="$2"; shift 2 ;;
+    --resolution) [[ $# -ge 2 ]] || die "--resolution needs a value"; resolution="$2"; shift 2 ;;
+    --local-port) [[ $# -ge 2 ]] || die "--local-port needs a value"; local_port="$2"; shift 2 ;;
+    --session) [[ $# -ge 2 ]] || die "--session needs a value"; session_id="$2"; shift 2 ;;
+    --server-path) [[ $# -ge 2 ]] || die "--server-path needs a value"; server_path="$2"; shift 2 ;;
+    --keep) keep=1; shift ;;
+    --update) update=1; shift ;;
+    --help|-h) usage; exit 0 ;;
+    --version) echo "remdesk $VERSION"; exit 0 ;;
+    --) shift; app=("$@"); break ;;
+    -*) die "unknown option: $1" ;;
+    *) [[ -z $target ]] || die "unexpected argument: $1"; target="$1"; shift ;;
+  esac
+done
+
+[[ $cmd == update ]] || [[ -n $target ]] || { usage >&2; exit 2; }
+[[ $cmd == update ]] || [[ $target =~ ^[^@[:space:]]+(@[^@[:space:]]+)?$ ]] || die "target must be user@host or a host/SSH alias"
+[[ -z $workdir || $workdir == /* ]] || die "--workdir must be an absolute remote path"
+[[ $resolution =~ ^[0-9]+x[0-9]+$ ]] || die "--resolution must be WxH"
+[[ -z $local_port || $local_port =~ ^[0-9]+$ ]] || die "--local-port must be numeric"
+
+if [[ $cmd == update ]]; then
+  update_run
+  exit 0
+fi
+
+# Opt-in update check (installed copies only; silent on any failure).
+update_check
+
+# Expand a leading ~ with the remote user's HOME: %q escapes ~, so leaving it
+# unexpanded would break remote command execution and the upload in equal measure.
+if [[ $server_path == '~' || $server_path == '~/'* ]]; then
+  remote_home="$(ssh "$target" 'printf %s "$HOME"' 2>/dev/null | tr -d '\r')"
+  [[ -n $remote_home ]] || die "cannot resolve remote HOME"
+  server_path="$remote_home/${server_path#'~'/}"
+fi
+printf -v qserver '%q' "$server_path"
+
+remote_cmd() {
+  local cmd
+  printf -v cmd '%q ' "$@"
+  ssh "$target" "$cmd"
+}
+
+case "$cmd" in
+  list) remote_cmd "$server_path" list; exit 0 ;;
+  status) remote_cmd "$server_path" status ${session_id:+"$session_id"}; exit 0 ;;
+  stop)
+    [[ -n $session_id ]] || die "stop needs --session ID"
+    remote_cmd "$server_path" stop "$session_id"
+    exit 0
+    ;;
+esac
+
+# Select the local binary for the REMOTE architecture.
+remote_arch="$(ssh "$target" 'uname -m' 2>/dev/null | tr -d '\r')" || die "cannot query remote architecture"
+case "$remote_arch" in
+  x86_64|amd64) arch=amd64 ;;
+  aarch64|arm64) arch=arm64 ;;
+  *) die "unsupported remote architecture: $remote_arch" ;;
+esac
+local_bin="${REMDSK_SERVER_BIN:-$SCRIPT_DIR/dist/remdesk-server-linux-$arch}"
+[[ -f $local_bin ]] || die "missing $local_bin (run 'make build' for linux-$arch)"
+[[ -x $local_bin ]] || chmod +x "$local_bin"
+remote_ver="$(remote_cmd "$server_path" version 2>/dev/null || true)"
+remote_sum="$(ssh "$target" "sha256sum $qserver 2>/dev/null | awk '{print \$1}'" | tr -d '\r')"
+local_sum="$(sha256sum "$local_bin" | awk '{print $1}')"
+if ((update)) || [[ -z $remote_ver ]] || [[ $remote_sum != "$local_sum" ]]; then
+  # The transfer does not create remote parent directories; a fresh account
+  # has no ~/.remdesk, so create it before the first upload.
+  parent_path="${server_path%/*}"
+  [[ $parent_path != "$server_path" ]] || parent_path="."
+  printf -v qparent '%q' "$parent_path"
+  ssh "$target" "mkdir -p -- $qparent" || die "cannot create remote directory $parent_path"
+  printf 'remdesk: uploading remdesk-server to %s\n' "$target" >&2
+  # The transfer rides the same fully-quoted ssh command pattern as
+  # mkdir/chmod/sha256sum: every remote string is escaped before it leaves
+  # the host, and the transfer does not depend on scp's transport mode.
+  ssh "$target" "cat > $qserver" <"$local_bin" || die "upload failed"
+  ssh "$target" "chmod +x $qserver" || die "chmod failed"
+fi
+
+if [[ -n $session_id ]]; then
+  line="$(remote_cmd "$server_path" status "$session_id")"
+  read -r _ sid rport persisted stale <<<"$line"
+  # The server reports staleness as a "stale=<bool>" token in the 5th STATUS
+  # field. An older server emits 4 fields, leaving stale empty — backward
+  # compatible. Strip the label, then a stale session must fail here rather
+  # than tunnel to a dead session and claim it is ready.
+  stale=${stale#stale=}
+  if [[ $stale == true ]]; then
+    die "session $sid is no longer running on the host"
+  fi
+  if [[ $persisted == true ]]; then
+    should_stop=0
+  else
+    should_stop=1
+    if ((keep)); then
+      remote_cmd "$server_path" persist "$sid" >/dev/null 2>&1 || die "cannot persist session $sid"
+      should_stop=0
+    fi
+  fi
+else
+  args=("$server_path" start)
+  [[ -n $workdir ]] && args+=(--workdir "$workdir")
+  args+=(--resolution "$resolution")
+  ((keep)) && args+=(--keep)
+  (( ${#app[@]} > 0 )) && args+=(-- "${app[@]}")
+  line="$(remote_cmd "${args[@]}")"
+  read -r _ sid rport _ <<<"$line"
+  ((keep)) && should_stop=0 || should_stop=1
+  ((keep)) && remote_cmd "$server_path" persist "$sid" >/dev/null 2>&1 || true
+fi
+[[ -n ${sid:-} && $rport =~ ^[0-9]+$ ]] || die "unexpected server response: $line"
+
+if [[ -z $local_port ]]; then
+  for _ in {1..100}; do
+    candidate=$((RANDOM % 20000 + 20000))
+    if ! (exec 3<>"/dev/tcp/127.0.0.1/$candidate") 2>/dev/null; then
+      local_port=$candidate
+      break
+    fi
+    exec 3>&-
+  done
+  [[ -n $local_port ]] || die "could not find a free local port"
+fi
+
+ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
+    -L "$local_port:127.0.0.1:$rport" "$target" &
+tunnel_pid=$!
+cleanup() {
+  trap - EXIT INT TERM HUP
+  kill "$tunnel_pid" 2>/dev/null || true
+  wait "$tunnel_pid" 2>/dev/null || true
+  if ((should_stop)); then
+    remote_cmd "$server_path" stop "$sid" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup EXIT INT TERM HUP
+
+url="http://127.0.0.1:$local_port/vnc.html?autoconnect=true&resize=remote&path=websockify"
+if command -v xdg-open >/dev/null 2>&1; then
+  xdg-open "$url" >/dev/null 2>&1 &
+elif command -v gio >/dev/null 2>&1; then
+  gio open "$url" >/dev/null 2>&1 &
+elif command -v open >/dev/null 2>&1; then
+  open "$url" >/dev/null 2>&1 &
+else
+  printf 'remdesk: open this URL in your browser:\n%s\n' "$url" >&2
+fi
+printf 'remdesk: session %s ready at %s\n' "$sid" "$url" >&2
+wait "$tunnel_pid"

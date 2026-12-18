@@ -1,0 +1,121 @@
+# remdesk
+
+Run a GUI application on a remote Linux machine and interact with it in your
+local browser. No Docker, Xpra, VNC server, or desktop environment is needed on
+either machine beyond a browser locally and SSH access remotely.
+
+## How it works
+
+`remdesk` is a local Bash launcher. It detects the remote CPU architecture,
+uploads the matching `remdesk-server` binary over SCP if needed, asks the server
+to start a session over SSH, forwards one loopback HTTP port, and opens noVNC in
+your browser. The Go binary embeds a static Xvnc, JWM, and noVNC; it unpacks the
+runtime on first use into `$XDG_CACHE_HOME/remdesk/runtime/` and runs everything
+as your SSH user. Remote HTTP/VNC listeners are bound to `127.0.0.1` only.
+
+## Install
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/supertorpe/remdesk/main/install.sh | bash
+```
+
+This downloads the latest GitHub release, verifies its checksums, installs to
+`~/.local/share/remdesk`, and symlinks `~/.local/bin/remdesk`. The installer
+removes itself when run as a file; piped runs leave nothing behind. No `sudo`
+is used and nothing is written outside `$HOME`.
+
+Note that `curl | bash` is trust-on-first-use: you run whatever is on the
+repo's `main` branch at that moment, and only the release tarball's checksums
+are verified afterwards.
+
+Alternatively, download `remdesk-<version>.tar.gz` from the
+[releases page](https://github.com/supertorpe/remdesk/releases), extract it,
+and run `./install.sh` from inside the extracted directory — the installer
+fetches and verifies the latest release itself rather than installing the
+extracted files, so the tarball is useful mainly for inspection.
+
+## Updates
+
+On first run, remdesk asks whether to check for new releases on every run.
+If stdin is not a terminal (scripts, CI), it enables the check without asking.
+The answer is stored in `~/.config/remdesk/config` (`AUTOUPDATE=yes|no`); you
+can edit it by hand or set `REMDSK_UPDATE_CHECK=0` to skip the check for one
+run. When a newer release exists, remdesk prints a hint; apply it with:
+
+```bash
+remdesk update
+```
+
+`remdesk update` downloads the new release, verifies its checksums, and
+replaces the local install. Remote hosts pick up the new server binary
+automatically on their next run (the launcher uploads it when its checksum
+differs).
+
+## Usage
+
+    ./remdesk user@host
+    ./remdesk user@host --workdir /home/user/projects
+    ./remdesk user@host --resolution 1920x1080
+    ./remdesk user@host --workdir /home/user/projects -- gitk
+    ./remdesk --keep user@host -- xterm -e bash
+    ./remdesk --session <ID> user@host
+    ./remdesk list user@host
+    ./remdesk status user@host
+    ./remdesk stop user@host --session <ID>
+
+Options: `--workdir`, `--resolution`, `--local-port`, `--keep`, `--session`,
+`--server-path`, `--update`, `--help`, `--version`.
+
+Environment: `REMDSK_SERVER_BIN` overrides the local server binary the
+launcher uploads (default: `dist/remdesk-server-linux-<remote-arch>` next to
+the script). `REMDSK_STATE_DIR` overrides the state directory and is applied
+on the remote host by `remdesk-server` (default:
+`${XDG_STATE_HOME:-$HOME/.local/state}/remdesk`).
+
+With `--keep`, the session and its apps survive disconnect; reconnect with
+`--session ID`. Without it, the session is stopped when the local command exits.
+Explicit `remdesk stop` always stops the session.
+
+Remote server commands (also available over SSH):
+
+    remdesk-server start [--workdir DIR] [--resolution WxH] [--keep] [-- APP...]
+    remdesk-server stop ID
+    remdesk-server list
+    remdesk-server status [ID]
+    remdesk-server exec ID -- APP ARG...
+    remdesk-server logs ID
+    remdesk-server persist ID
+    remdesk-server version
+
+## State and cleanup
+
+Session metadata, logs, and control sockets live under
+`${XDG_STATE_HOME:-$HOME/.local/state}/remdesk/`. Metadata is `0600`, directories
+are `0700`. Stopping a session terminates its app, JWM, Xvnc, and HTTP server
+process groups before removing its metadata; logs are kept for diagnosis.
+
+Note that `list` and `status` are not read-only: they first prune stale
+sessions, which kills the recorded child process groups and deletes the
+stale sessions' metadata and sockets. On a shared host, expect that state
+mutation from a read-only-looking command. Session logs are not deleted by
+pruning; they age out after a retention window instead.
+
+## Local requirements
+
+Bash, OpenSSH client, SCP, `sha256sum`, and `xdg-open`, `gio`, or `open`.
+
+## Build
+
+A Go toolchain is not required locally; Docker is used only at build time:
+
+    make image
+    make runtime          # static JWM archives for amd64 and arm64
+    make assets           # vendor noVNC v1.7.0
+    make build            # dist/remdesk-server-linux-amd64 and -arm64
+    make test
+    make ci
+
+Building `linux/arm64` on an amd64 host requires binfmt/QEMU:
+
+    docker run --rm --privileged tonistiigi/binfmt --install arm64
+

@@ -1,0 +1,33 @@
+FROM alpine:3.21 AS build
+
+RUN apk add --no-cache \
+      build-base pkgconf curl xz file \
+      libx11-dev libx11-static libxcb-dev libxcb-static \
+      libxau-dev libxdmcp-dev
+
+WORKDIR /work
+RUN curl -fsSL https://github.com/joewing/jwm/releases/download/v2.4.6/jwm-2.4.6.tar.xz \
+      | tar xJ --strip-components=1
+
+RUN ./configure \
+      --disable-confirm \
+      --disable-icons \
+      --disable-png \
+      --disable-jpeg \
+      --disable-rsvg \
+      --disable-cairo \
+      --disable-pango \
+      --disable-xft \
+      --disable-xrender \
+      --disable-xpm \
+      --disable-xbm \
+      --disable-shape \
+      --disable-xmu \
+      --disable-xinerama \
+    && make -C src -j"$(nproc)" LDFLAGS="-static $(pkg-config --static --libs x11)" \
+    && file src/jwm | grep -q 'statically linked' \
+    && mkdir -p /out/bin \
+    && install -m755 src/jwm /out/bin/jwm
+
+FROM scratch AS export
+COPY --from=build /out /

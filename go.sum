@@ -1,0 +1,6 @@
+github.com/coder/portabledesktop/runtime v0.0.0-20260908155435-7f03b98fb60c h1:GmJqPlKyET/N7dDZjZEvnLZ0Z/5Vt29q4861kwnAsAA=
+github.com/coder/portabledesktop/runtime v0.0.0-20260908155435-7f03b98fb60c/go.mod h1:+lj4MkY0TJqa83tKSy8rxvZwLJeQPKZ242MOJibS24M=
+github.com/coder/websocket v1.8.16 h1:3u7G2/C4IF5ncN2CgWFzJDxi6r2YcAkrH4iuhW9Ufwo=
+github.com/coder/websocket v1.8.16/go.mod h1:slZlZ2RCpBuY7SoXP2ua+STdhFHqyi8S9HbNrP06H18=
+github.com/klauspost/compress v1.20.0 h1:a3C1ke2ohxFymNlb2HWAHjDeKCI90scRskErZkR0ezA=
+github.com/klauspost/compress v1.20.0/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=

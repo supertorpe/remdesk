@@ -1,0 +1,498 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+mkdir -p "$TMP/bin" "$TMP/dist"
+: > "$TMP/dist/remdesk-server-linux-amd64"
+# Marker payload: lets the harness observe which dist binary was uploaded —
+# the transfer streams the file over ssh, so its path is not a command arg.
+printf 'marker-tmp-dist-arm64\n' > "$TMP/dist/remdesk-server-linux-arm64"
+chmod +x "$TMP/dist/remdesk-server-"*
+
+# Sandbox the update config for every section: sections that run an installed
+# copy (VERSION file present) reach update_check, and an unset config would
+# make the non-TTY first-run branch write the developer's real
+# ~/.config/remdesk/config. Exported before any launcher invocation.
+export REMDSK_CONFIG="$TMP/cfg"
+
+cat > "$TMP/bin/ssh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$MOCK_LOG"
+case "$*" in
+  *'printf %s "$HOME"'*) echo /home/mock ;;
+  *uname\ -m*) echo aarch64 ;;
+  *" version"*) echo 'remdesk-server 0.2.0' ;;
+  *sha256sum*)
+    if [[ -n ${MOCK_REMOTE_SUM:-} ]]; then echo "$MOCK_REMOTE_SUM"; else echo 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  /x'; fi ;;
+  *" start"*) echo 'SESSION abc123 6080' ;;
+  *" status"*)
+    if [[ -n ${MOCK_STALE:-} ]]; then
+      echo "STATUS abc123 6080 ${MOCK_PERSIST:-true} stale=${MOCK_STALE}"
+    else
+      echo "STATUS abc123 6080 ${MOCK_PERSIST:-true}"
+    fi ;;
+  *" stop"*) echo stopped ;;
+  *'cat >'*)
+    if [[ -n ${MOCK_FAIL_UPLOAD:-} ]]; then exit 1; fi
+    cat >>"$MOCK_LOG" ;;
+  *) ;;
+esac
+exit 0
+EOF
+cat > "$TMP/bin/scp" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$MOCK_LOG"
+[[ -z ${MOCK_FAIL_UPLOAD:-} ]] || exit 1
+exit 0
+EOF
+cat > "$TMP/bin/xdg-open" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$MOCK_LOG"
+EOF
+cat > "$TMP/bin/curl" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$MOCK_LOG"
+prev=""; out=""
+for a in "$@"; do [[ $prev == -o ]] && out=$a; prev=$a; done
+if [[ ${MOCK_API_FAIL:-} == 1 ]]; then
+  case $* in *releases/latest*) exit 22 ;; esac
+fi
+case $* in
+  *releases/latest*) printf '{"tag_name": "%s"}\n' "${MOCK_LATEST_TAG:-v0.0.0}" ;;
+  *) if [[ -n $out && -n ${MOCK_ASSET_DIR:-} ]]; then
+       cp "$MOCK_ASSET_DIR/$(basename "$out")" "$out"
+     fi ;;
+esac
+EOF
+cat > "$TMP/bin/sha256sum" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in
+  -c|--check) exec /usr/bin/sha256sum "$@" ;;
+esac
+printf '%s\n' 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  local'
+EOF
+chmod +x "$TMP/bin/"*
+
+export MOCK_LOG="$TMP/log"
+export PATH="$TMP/bin:$PATH"
+# Do not set REMDSK_SERVER_BIN: this harness must exercise remote-arch selection.
+
+fail=0
+check() { if ! grep -q -- "$1" "$MOCK_LOG"; then echo "MISSING: $1" >&2; fail=1; fi; }
+
+# 1. remote arch drives binary selection and deployment
+cp "$ROOT/remdesk" "$TMP/remdesk"
+( cd "$TMP" && ./remdesk --resolution 800x600 --workdir /home/u --keep user@host -- xterm -e bash ) \
+  >"$TMP/out1" 2>&1 || { echo "start failed"; cat "$TMP/out1"; fail=1; }
+: > "$MOCK_LOG"
+( cd "$TMP" && ./remdesk --resolution 800x600 --workdir /home/u --keep user@host -- xterm -e bash ) \
+  >"$TMP/out2" 2>&1 || true
+grep -q 'uname -m' "$MOCK_LOG" || { echo "remote arch not queried" >&2; fail=1; }
+grep -q 'marker-tmp-dist-arm64' "$MOCK_LOG" || { echo "arm64 binary not selected" >&2; fail=1; }
+grep -q -- '--keep' "$MOCK_LOG" || { echo "--keep not forwarded" >&2; fail=1; }
+grep -q -- '-L' "$MOCK_LOG" || { echo "no SSH forward" >&2; fail=1; }
+grep -q 'vnc.html' "$MOCK_LOG" || { echo "browser not opened" >&2; fail=1; }
+grep -q 'mkdir -p' "$MOCK_LOG" || { echo "remote parent dir not created before upload" >&2; fail=1; }
+if grep -q -- ' stop ' "$MOCK_LOG"; then echo "kept session was stopped" >&2; fail=1; fi
+
+# 2a. reconnect to a persistent session: no stop, no upgrade needed
+: > "$MOCK_LOG"
+export MOCK_PERSIST=true
+( cd "$TMP" && ./remdesk --session abc123 user@host ) >/dev/null 2>&1 || true
+if grep -q -- ' stop ' "$MOCK_LOG"; then echo "persistent reconnect stopped the session" >&2; fail=1; fi
+grep -q -- 'status' "$MOCK_LOG" || { echo "reconnect did not read status" >&2; fail=1; }
+if grep -q -- ' persist ' "$MOCK_LOG"; then echo "persistent reconnect issued needless persist" >&2; fail=1; fi
+
+# 2b. reconnect to a non-persistent session: the tunnel end stops it
+: > "$MOCK_LOG"
+export MOCK_PERSIST=false
+( cd "$TMP" && ./remdesk --session abc123 user@host ) >/dev/null 2>&1 || true
+grep -q -- ' stop ' "$MOCK_LOG" || { echo "non-persistent reconnect was not stopped" >&2; fail=1; }
+
+# 2c. --keep on a reconnect upgrades a non-persistent session
+: > "$MOCK_LOG"
+( cd "$TMP" && ./remdesk --keep --session abc123 user@host ) >/dev/null 2>&1 || true
+grep -q -- ' persist ' "$MOCK_LOG" || { echo "--keep reconnect did not upgrade persistence" >&2; fail=1; }
+if grep -q -- ' stop ' "$MOCK_LOG"; then echo "upgraded reconnect was stopped" >&2; fail=1; fi
+export MOCK_PERSIST=true
+
+# 2d. A stale reconnect must fail clearly instead of tunneling to a dead
+# session and claiming it is ready. The server reports staleness in the 5th
+# STATUS field (F14); the launcher must parse and honor it (F4).
+: > "$MOCK_LOG"
+export MOCK_STALE=true
+rc=0
+out=$( cd "$TMP" && ./remdesk --session abc123 user@host 2>&1 ) || rc=$?
+unset MOCK_STALE
+if (( rc == 0 )); then echo "stale reconnect exited 0" >&2; fail=1; fi
+if grep -q 'ready at' <<<"$out"; then echo "stale reconnect claimed the session ready" >&2; fail=1; fi
+if ! grep -q 'abc123' <<<"$out"; then echo "stale reconnect did not name the session (got: $out)" >&2; fail=1; fi
+
+# 3. shell metacharacters stay literal in the remote command
+: > "$MOCK_LOG"
+( cd "$TMP" && ./remdesk --workdir '/tmp/a b;touch pwned' user@host ) >/dev/null 2>&1 || true
+if [ -e "$TMP/pwned" ] || [ -e pwned ]; then echo "workdir escaped into a shell" >&2; fail=1; fi
+# remote_cmd uses printf %q, so the log contains a shell-escaped form; assert
+# the payload is present but was not interpreted as a shell command.
+grep -q 'pwned' "$MOCK_LOG" || { echo "workdir not passed verbatim" >&2; fail=1; }
+
+# 4. bare host / ssh-config alias (no user@) is accepted
+: > "$MOCK_LOG"
+( cd "$TMP" && ./remdesk 192.168.107.93 ) >"$TMP/out4" 2>&1 || { echo "bare host failed"; cat "$TMP/out4"; fail=1; }
+grep -q 'uname -m' "$MOCK_LOG" || { echo "bare host did not reach ssh" >&2; fail=1; }
+grep -q '192.168.107.93' "$MOCK_LOG" || { echo "bare host target not used" >&2; fail=1; }
+
+# 5. local help/version work without SSH
+"$ROOT/remdesk" --version | grep -q remdesk || { echo "--version broken" >&2; fail=1; }
+"$ROOT/remdesk" --help | grep -q -- '--keep' || { echo "--help broken" >&2; fail=1; }
+
+# 5b. Safety net F10/F15: the usage text and README must document the real
+# environment knobs and the list/status pruning side effect. RED before the
+# fix: usage hides REMDSK_SERVER_BIN/REMDSK_STATE_DIR and neither surface
+# mentions that list/status prune stale sessions.
+"$ROOT/remdesk" --help >"$TMP/help5b" 2>&1
+grep -q 'REMDSK_SERVER_BIN' "$TMP/help5b" || { echo "5b usage hides REMDSK_SERVER_BIN" >&2; fail=1; }
+grep -q 'REMDSK_STATE_DIR' "$TMP/help5b" || { echo "5b usage hides REMDSK_STATE_DIR" >&2; fail=1; }
+grep -qi 'prune' "$TMP/help5b" || { echo "5b usage does not mention the list/status pruning side effect" >&2; fail=1; }
+grep -q 'REMDSK_SERVER_BIN' "$ROOT/README.md" || { echo "5b README hides REMDSK_SERVER_BIN" >&2; fail=1; }
+grep -q 'REMDSK_STATE_DIR' "$ROOT/README.md" || { echo "5b README hides REMDSK_STATE_DIR" >&2; fail=1; }
+grep -qi 'prune' "$ROOT/README.md" || { echo "5b README does not mention the list/status pruning side effect" >&2; fail=1; }
+
+# 6. installed copy: symlink invocation resolves the real script dir
+mkdir -p "$TMP/inst/dist" "$TMP/link"
+cp "$ROOT/remdesk" "$TMP/inst/remdesk"
+chmod +x "$TMP/inst/remdesk"
+echo 9.8.7 > "$TMP/inst/VERSION"
+: > "$TMP/inst/dist/remdesk-server-linux-amd64"
+printf 'marker-inst-dist-arm64\n' > "$TMP/inst/dist/remdesk-server-linux-arm64"
+chmod +x "$TMP/inst/dist/"*
+ln -s "$TMP/inst/remdesk" "$TMP/link/remdesk"
+
+"$TMP/link/remdesk" --version | grep -q '9.8.7' || { echo "symlinked --version did not read VERSION file" >&2; fail=1; }
+
+: > "$MOCK_LOG"
+( "$TMP/link/remdesk" user@host ) >"$TMP/out6" 2>&1 || { echo "symlinked session start failed"; cat "$TMP/out6"; fail=1; }
+grep -q 'marker-inst-dist-arm64' "$MOCK_LOG" || { echo "symlinked run did not select the installed dist binary" >&2; fail=1; }
+
+# 7. update check: config, prompt, env skip, hint, silence
+export REMDSK_CONFIG="$TMP/cfg"
+rm -f "$REMDSK_CONFIG"
+
+mk_install() { # $1: target dir -> install-like tree with VERSION 1.0.0
+  mkdir -p "$1/dist"
+  cp "$ROOT/remdesk" "$1/remdesk"
+  chmod +x "$1/remdesk"
+  echo 1.0.0 > "$1/VERSION"
+  : > "$1/dist/remdesk-server-linux-amd64"
+  : > "$1/dist/remdesk-server-linux-arm64"
+  chmod +x "$1/dist/"*
+}
+mk_install "$TMP/inst2"
+
+# 7a. non-TTY first run writes AUTOUPDATE=yes without prompting
+: > "$MOCK_LOG"
+export MOCK_LATEST_TAG=v0.9.0
+( cd "$TMP/inst2" && ./remdesk user@host ) >"$TMP/out7a" 2>&1 || { echo "7a session failed"; cat "$TMP/out7a"; fail=1; }
+grep -q '^AUTOUPDATE=yes$' "$REMDSK_CONFIG" || { echo "7a config not written" >&2; fail=1; }
+grep -q '0.9.0 available' "$TMP/out7a" && { echo "7a older tag produced a hint" >&2; fail=1; }
+
+# 7b. AUTOUPDATE=no suppresses the API call
+echo 'AUTOUPDATE=no' > "$REMDSK_CONFIG"
+: > "$MOCK_LOG"
+( cd "$TMP/inst2" && ./remdesk user@host ) >"$TMP/out7b" 2>&1 || { echo "7b session failed"; cat "$TMP/out7b"; fail=1; }
+grep -q 'releases/latest' "$MOCK_LOG" && { echo "7b API called despite AUTOUPDATE=no" >&2; fail=1; }
+
+# 7c. REMDSK_UPDATE_CHECK=0 skips the check even when enabled
+echo 'AUTOUPDATE=yes' > "$REMDSK_CONFIG"
+: > "$MOCK_LOG"
+( cd "$TMP/inst2" && REMDSK_UPDATE_CHECK=0 ./remdesk user@host ) >"$TMP/out7c" 2>&1 || { echo "7c session failed"; cat "$TMP/out7c"; fail=1; }
+grep -q 'releases/latest' "$MOCK_LOG" && { echo "7c API called despite REMDSK_UPDATE_CHECK=0" >&2; fail=1; }
+
+# 7d. newer tag produces the hint line
+: > "$MOCK_LOG"
+export MOCK_LATEST_TAG=v2.0.0
+( cd "$TMP/inst2" && ./remdesk user@host ) >"$TMP/out7d" 2>&1 || { echo "7d session failed"; cat "$TMP/out7d"; fail=1; }
+grep -q '2.0.0 available' "$TMP/out7d" || { echo "7d hint not printed" >&2; fail=1; }
+
+# 7e. API failure is silent and the session still starts
+: > "$MOCK_LOG"
+export MOCK_API_FAIL=1
+( cd "$TMP/inst2" && ./remdesk user@host ) >"$TMP/out7e" 2>&1 || { echo "7e session failed on API failure"; cat "$TMP/out7e"; fail=1; }
+grep -q 'available' "$TMP/out7e" && { echo "7e hint printed on API failure" >&2; fail=1; }
+unset MOCK_API_FAIL
+
+# 7f. dev checkout (no VERSION file) never checks and never prompts
+rm -f "$REMDSK_CONFIG"
+mkdir -p "$TMP/devcheck/dist"
+cp "$ROOT/remdesk" "$TMP/devcheck/remdesk"
+chmod +x "$TMP/devcheck/remdesk"
+: > "$TMP/devcheck/dist/remdesk-server-linux-amd64"
+: > "$TMP/devcheck/dist/remdesk-server-linux-arm64"
+chmod +x "$TMP/devcheck/dist/"*
+: > "$MOCK_LOG"
+( cd "$TMP/devcheck" && ./remdesk --resolution 800x600 user@host ) >"$TMP/out7f" 2>&1 || { echo "7f session failed"; cat "$TMP/out7f"; fail=1; }
+grep -q 'releases/latest' "$MOCK_LOG" && { echo "7f dev checkout hit the API" >&2; fail=1; }
+[ -f "$REMDSK_CONFIG" ] && { echo "7f dev checkout wrote a config" >&2; fail=1; }
+
+# 7g. unwritable config dir: session survives, no shell error noise on stderr
+mkdir -p "$TMP/ro"
+chmod 555 "$TMP/ro"
+( REMDSK_CONFIG="$TMP/ro/cfg" "$TMP/inst2/remdesk" --resolution 800x600 user@host ) >"$TMP/out7g" 2>"$TMP/err7g" || {
+  echo "7g session failed with read-only config dir"; cat "$TMP/err7g"; fail=1; }
+if grep -qE '(line|línea) [0-9]+' "$TMP/err7g"; then
+  echo "7g shell error noise leaked to stderr" >&2; fail=1
+fi
+# Locale-independent belt: every stderr line must come from the launcher
+# itself (the ssh/scp/xdg-open mocks write to $MOCK_LOG, not stderr).
+if grep -qv '^remdesk: ' "$TMP/err7g"; then
+  echo "7g unexpected non-remdesk stderr output" >&2; fail=1
+fi
+chmod 755 "$TMP/ro"
+
+# 8. remdesk update
+mk_release_fixture() { # $1: version, $2: good|bad -> echoes tarball path
+  local dir="$TMP/fx-$1-$2"
+  mkdir -p "$dir/remdesk-$1/dist"
+  cp "$ROOT/remdesk" "$dir/remdesk-$1/remdesk"
+  echo "$1" > "$dir/remdesk-$1/VERSION"
+  : > "$dir/remdesk-$1/dist/remdesk-server-linux-amd64"
+  : > "$dir/remdesk-$1/dist/remdesk-server-linux-arm64"
+  chmod +x "$dir/remdesk-$1/remdesk" "$dir/remdesk-$1/dist/"*
+  ( cd "$dir/remdesk-$1" && /usr/bin/sha256sum remdesk VERSION dist/* > sha256sums.txt )
+  if [[ $2 == bad ]]; then
+    sed -i 's/^[0-9a-f][0-9a-f]*/00000000/' "$dir/remdesk-$1/sha256sums.txt"
+  fi
+  tar -czf "$dir/remdesk-$1.tar.gz" -C "$dir" "remdesk-$1"
+  printf '%s\n' "$dir/remdesk-$1.tar.gz"
+}
+
+# 8a. happy path: files replaced, VERSION updated, config preserved
+echo 'AUTOUPDATE=yes' > "$REMDSK_CONFIG"
+mkdir -p "$TMP/upd/dist" "$TMP/assets"
+cp "$ROOT/remdesk" "$TMP/upd/remdesk"
+chmod +x "$TMP/upd/remdesk"
+echo 1.0.0 > "$TMP/upd/VERSION"
+: > "$TMP/upd/dist/remdesk-server-linux-amd64"
+: > "$TMP/upd/dist/remdesk-server-linux-arm64"
+chmod +x "$TMP/upd/dist/"*
+good_tar="$(mk_release_fixture 2.0.0 good)"
+export MOCK_LATEST_TAG=v2.0.0 MOCK_ASSET_DIR="$TMP/assets"
+cp "$good_tar" "$TMP/assets/"
+( "$TMP/upd/remdesk" update ) >"$TMP/out8a" 2>&1 || { echo "8a update failed"; cat "$TMP/out8a"; fail=1; }
+grep -q 'updated to 2.0.0' "$TMP/out8a" || { echo "8a no updated message" >&2; fail=1; }
+grep -q '^2.0.0$' "$TMP/upd/VERSION" || { echo "8a VERSION not updated" >&2; fail=1; }
+grep -q '^AUTOUPDATE=yes$' "$REMDSK_CONFIG" || { echo "8a config not preserved" >&2; fail=1; }
+
+# 8b. already up to date
+( "$TMP/upd/remdesk" update ) >"$TMP/out8b" 2>&1 || { echo "8b update failed"; cat "$TMP/out8b"; fail=1; }
+grep -q 'already up to date (2.0.0)' "$TMP/out8b" || { echo "8b message wrong" >&2; fail=1; }
+
+# 8c. checksum mismatch: install untouched, nonzero exit
+mkdir -p "$TMP/upd2/dist"
+cp "$ROOT/remdesk" "$TMP/upd2/remdesk"
+chmod +x "$TMP/upd2/remdesk"
+echo 1.0.0 > "$TMP/upd2/VERSION"
+: > "$TMP/upd2/dist/remdesk-server-linux-amd64"
+: > "$TMP/upd2/dist/remdesk-server-linux-arm64"
+chmod +x "$TMP/upd2/dist/"*
+bad_tar="$(mk_release_fixture 3.0.0 bad)"
+export MOCK_LATEST_TAG=v3.0.0
+cp "$bad_tar" "$TMP/assets/"
+( "$TMP/upd2/remdesk" update ) >"$TMP/out8c" 2>&1 && { echo "8c update succeeded despite bad checksums" >&2; fail=1; }
+grep -q '^1.0.0$' "$TMP/upd2/VERSION" || { echo "8c VERSION was modified" >&2; fail=1; }
+
+# 8d. dev checkout refuses
+( "$ROOT/remdesk" update ) >"$TMP/out8d" 2>&1 && { echo "8d update succeeded on dev checkout" >&2; fail=1; }
+grep -q 'not an installed copy' "$TMP/out8d" || { echo "8d refusal message wrong" >&2; fail=1; }
+
+# 8e. failure mid-swap (cp fails) leaves no .remdesk-update.* stage dir behind
+mkdir -p "$TMP/upd3/dist"
+cp "$ROOT/remdesk" "$TMP/upd3/remdesk"
+chmod +x "$TMP/upd3/remdesk"
+echo 1.0.0 > "$TMP/upd3/VERSION"
+: > "$TMP/upd3/dist/remdesk-server-linux-amd64"
+: > "$TMP/upd3/dist/remdesk-server-linux-arm64"
+chmod +x "$TMP/upd3/dist/"*
+export MOCK_LATEST_TAG=v4.0.0
+cp "$(mk_release_fixture 4.0.0 good)" "$TMP/assets/"
+cat > "$TMP/bin/cp" <<'EOF'
+#!/usr/bin/env bash
+for a in "$@"; do
+  case "$a" in *.remdesk-update.*) exit 1 ;; esac
+done
+exec /usr/bin/cp "$@"
+EOF
+chmod +x "$TMP/bin/cp"
+( "$TMP/upd3/remdesk" update ) >"$TMP/out8e" 2>&1 || true
+rm -f "$TMP/bin/cp"
+if ls "$TMP/upd3"/.remdesk-update.[0-9]* >/dev/null 2>&1; then
+  echo "8e stage dir leaked after mid-swap failure" >&2; fail=1
+fi
+
+# 8e2. install path containing a single quote: the EXIT trap must stay
+# syntactically valid — an unbalanced quote breaks the trap and skips
+# cleanup entirely. Locale-independent check: stderr must be exactly the
+# one remdesk message (a broken trap appends a bash parse error).
+quote_dir="$TMP/o'brien"
+mk_install "$quote_dir"
+cat > "$TMP/bin/tar" <<'EOF'
+#!/usr/bin/env bash
+exit 2
+EOF
+chmod +x "$TMP/bin/tar"
+( "$quote_dir/remdesk" update ) >"$TMP/out8e2" 2>"$TMP/err8e2" || true
+rm -f "$TMP/bin/tar"
+if [[ "$(wc -l <"$TMP/err8e2")" != 1 ]] || ! grep -qx 'remdesk: extract failed' "$TMP/err8e2"; then
+  echo "8e2 broken EXIT trap or extra stderr on quoted install path" >&2; fail=1
+fi
+if ls "$quote_dir"/.remdesk-update.[0-9]* >/dev/null 2>&1; then
+  echo "8e2 stage dir leaked on quoted install path" >&2; fail=1
+fi
+
+# 8f. concurrent update refuses while another run holds the lock
+flock -x "$TMP/upd2/.remdesk-update.lock" -c 'sleep 3' &
+lock_pid=$!
+sleep 0.3
+( "$TMP/upd2/remdesk" update ) >"$TMP/out8f" 2>&1 && { echo "8f update succeeded despite held lock" >&2; fail=1; }
+grep -q 'another update' "$TMP/out8f" || { echo "8f lock refusal message wrong" >&2; cat "$TMP/out8f"; fail=1; }
+wait "$lock_pid" 2>/dev/null || true
+# lock released: the same update now proceeds — the 4.0.0 fixture in
+# $TMP/assets is good, so this run actually upgrades upd2 to 4.0.0; what
+# matters is that the lock refusal is gone.
+( "$TMP/upd2/remdesk" update ) >"$TMP/out8f2" 2>&1 || true
+grep -q 'another update' "$TMP/out8f2" && { echo "8f lock not released after holder exited" >&2; fail=1; }
+
+# 9. install.sh
+# 9a. run as a file: installs, symlinks, removes itself
+fake_home="$TMP/home"
+mkdir -p "$fake_home"
+inst_tar="$(mk_release_fixture 5.5.5 good)"
+mkdir -p "$TMP/assets2"
+cp "$inst_tar" "$TMP/assets2/"
+cp "$ROOT/install.sh" "$TMP/install-copy.sh"
+chmod +x "$TMP/install-copy.sh"
+( cd "$TMP" && HOME="$fake_home" MOCK_ASSET_DIR="$TMP/assets2" INSTALL_VERSION=v5.5.5 \
+    ./install-copy.sh ) >"$TMP/out9a" 2>&1 || { echo "9a install failed"; cat "$TMP/out9a"; fail=1; }
+[ -x "$fake_home/.local/share/remdesk/remdesk" ] || { echo "9a launcher not installed" >&2; fail=1; }
+[ -f "$fake_home/.local/share/remdesk/VERSION" ] || { echo "9a VERSION not installed" >&2; fail=1; }
+[ -x "$fake_home/.local/share/remdesk/dist/remdesk-server-linux-amd64" ] || { echo "9a amd64 binary not installed" >&2; fail=1; }
+[ -x "$fake_home/.local/share/remdesk/dist/remdesk-server-linux-arm64" ] || { echo "9a arm64 binary not installed" >&2; fail=1; }
+[[ "$(readlink "$fake_home/.local/bin/remdesk")" == "$fake_home/.local/share/remdesk/remdesk" ]] || { echo "9a symlink wrong" >&2; fail=1; }
+[ -f "$TMP/install-copy.sh" ] && { echo "9a install.sh did not remove itself" >&2; fail=1; }
+grep -q '5.5.5 installed' "$TMP/out9a" || { echo "9a success message missing" >&2; fail=1; }
+
+# 9b. piped run: no self-removal target exists; install still works
+cp "$ROOT/install.sh" "$TMP/install-pipe.sh"
+( cd "$TMP" && HOME="$fake_home" MOCK_ASSET_DIR="$TMP/assets2" INSTALL_VERSION=v5.5.5 \
+    bash < "$TMP/install-pipe.sh" ) >"$TMP/out9b" 2>&1 || { echo "9b piped install failed"; cat "$TMP/out9b"; fail=1; }
+[ -f "$TMP/install-pipe.sh" ] || { echo "9b piped run deleted an unrelated file" >&2; fail=1; }
+grep -q '5.5.5 installed' "$TMP/out9b" || { echo "9b success message missing" >&2; fail=1; }
+
+# 9c. checksum mismatch: install refused, nothing placed, script kept
+bad_inst_tar="$(mk_release_fixture 6.6.6 bad)"
+mkdir -p "$TMP/assets3"
+cp "$bad_inst_tar" "$TMP/assets3/"
+cp "$ROOT/install.sh" "$TMP/install-bad.sh"
+chmod +x "$TMP/install-bad.sh"
+( cd "$TMP" && HOME="$TMP/home-bad" MOCK_ASSET_DIR="$TMP/assets3" INSTALL_VERSION=v6.6.6 \
+    ./install-bad.sh ) >"$TMP/out9c" 2>&1 && { echo "9c install succeeded despite bad checksums" >&2; fail=1; }
+grep -q 'checksum verification failed' "$TMP/out9c" || { echo "9c failure message wrong" >&2; fail=1; }
+[ -e "$TMP/home-bad/.local/share/remdesk/remdesk" ] && { echo "9c files were placed despite failed verification" >&2; fail=1; }
+[ -f "$TMP/install-bad.sh" ] || { echo "9c install.sh removed itself on failure" >&2; fail=1; }
+
+# 10. make release-package produces the spec layout with valid checksums
+cd "$ROOT"
+mkdir -p dist   # harness must work on a clean checkout with no dist/ yet
+fake_dist=0
+for a in amd64 arm64; do
+  if [[ ! -f dist/remdesk-server-linux-$a ]]; then
+    : > "dist/remdesk-server-linux-$a"
+    fake_dist=1
+  fi
+done
+make_paths_clean="${PATH#"$TMP/bin:"}"
+PATH="$make_paths_clean" make release-package VERSION=0.0.1 >/dev/null 2>&1 || { echo "10 release-package failed" >&2; fail=1; }
+# Invalid VERSION shapes must be rejected before any dist/ side effects.
+for bad_version in 1abc latest 1.2; do
+  PATH="$make_paths_clean" make release-package VERSION="$bad_version" >/dev/null 2>&1 \
+    && { echo "10 accepted invalid VERSION: $bad_version" >&2; fail=1; }
+done
+# Capture the listing once: `tar | grep -q` races under pipefail (grep exits
+# on first match, tar gets SIGPIPE writing the rest, pipeline reads as failure).
+rel_listing="$(tar -tzf dist/remdesk-0.0.1.tar.gz)"
+for entry in \
+  install.sh \
+  remdesk-0.0.1/remdesk \
+  remdesk-0.0.1/VERSION \
+  remdesk-0.0.1/sha256sums.txt \
+  remdesk-0.0.1/dist/remdesk-server-linux-amd64 \
+  remdesk-0.0.1/dist/remdesk-server-linux-arm64
+do
+  grep -qxF -- "$entry" <<<"$rel_listing" || { echo "10 missing from tarball: $entry" >&2; fail=1; }
+done
+extract_dir="$TMP/relcheck"
+mkdir -p "$extract_dir"
+tar -xzf dist/remdesk-0.0.1.tar.gz -C "$extract_dir"
+( cd "$extract_dir/remdesk-0.0.1" && /usr/bin/sha256sum -c sha256sums.txt >/dev/null ) \
+  || { echo "10 tarball checksums invalid" >&2; fail=1; }
+grep -q '^0.0.1$' "$extract_dir/remdesk-0.0.1/VERSION" || { echo "10 VERSION content wrong" >&2; fail=1; }
+rm -rf "$extract_dir"
+if [[ $fake_dist == 1 ]]; then
+  rm -f dist/remdesk-server-linux-amd64 dist/remdesk-server-linux-arm64
+fi
+
+# 11. release workflow: tag-triggered package build + direct publish
+wf=".github/workflows/release.yml"
+[[ -f $wf ]] || { echo "11 missing $wf" >&2; fail=1; }
+if [[ -f $wf ]]; then
+  grep -q "v\[0-9\]\*\.\[0-9\]\*\.\[0-9\]\*" "$wf" || { echo "11 no vX.Y.Z tag trigger" >&2; fail=1; }
+  grep -q 'workflow_dispatch' "$wf" || { echo "11 no manual dispatch" >&2; fail=1; }
+  grep -q 'make release VERSION=' "$wf" || { echo "11 workflow does not call make release" >&2; fail=1; }
+  grep -q 'gh release create' "$wf" || { echo "11 workflow does not create a GitHub release" >&2; fail=1; }
+  grep -q -- '--generate-notes' "$wf" || { echo "11 release lacks generated notes" >&2; fail=1; }
+  grep -q -- '--draft' "$wf" && { echo "11 release must publish directly, not draft" >&2; fail=1; }
+  grep -q 'contents: write' "$wf" || { echo "11 publish job lacks contents: write" >&2; fail=1; }
+  grep -q 'actions/checkout' "$wf" || { echo "11 workflow does not check out the repo" >&2; fail=1; }
+fi
+
+# 12. Safety net: a successful run completes the upload with a chmod on the
+# server path (mechanism-neutral: any transfer command must be followed).
+: > "$MOCK_LOG"
+( cd "$TMP" && ./remdesk user@host ) >/dev/null 2>&1 || { echo "12 session failed" >&2; fail=1; }
+grep -qF 'chmod +x /home/mock/.remdesk/remdesk-server' "$MOCK_LOG" || { echo "12 chmod did not follow the upload" >&2; fail=1; }
+
+# 13. Safety net: a failed remote transfer aborts the run with the upload
+# failure message and a nonzero exit. The failure injection is mechanism-
+# specific (the mock decides which command fails); the assertion is not.
+: > "$MOCK_LOG"
+export MOCK_FAIL_UPLOAD=1
+rc=0
+out=$( cd "$TMP" && ./remdesk user@host 2>&1 ) || rc=$?
+unset MOCK_FAIL_UPLOAD
+if (( rc == 0 )); then echo "13 failed upload exited 0" >&2; fail=1; fi
+grep -q 'upload failed' <<<"$out" || { echo "13 failure message missing (got: $out)" >&2; fail=1; }
+
+# 14. Safety net: when the remote checksum equals the local one, the upload
+# branch is skipped entirely (no mkdir, no chmod) — the checksum gate holds.
+: > "$MOCK_LOG"
+probe_sum="$(sha256sum probe 2>/dev/null | awk '{print $1}')"
+export MOCK_REMOTE_SUM="$probe_sum"
+( cd "$TMP" && ./remdesk user@host ) >/dev/null 2>&1 || { echo "14 session failed" >&2; fail=1; }
+unset MOCK_REMOTE_SUM
+if grep -q 'mkdir -p' "$MOCK_LOG"; then echo "14 upload branch ran despite matching checksums" >&2; fail=1; fi
+if grep -q 'chmod +x' "$MOCK_LOG"; then echo "14 chmod ran despite matching checksums" >&2; fail=1; fi
+
+# 15. Server-path handling: whatever --server-path contains, the value may
+# reach remote commands only in shell-escaped form; the raw input string
+# must never appear in a remote command.
+: > "$MOCK_LOG"
+( cd "$TMP" && ./remdesk --server-path '/tmp/srv;bin' user@host ) >/dev/null 2>&1 || true
+if grep -qF '/tmp/srv;bin' "$MOCK_LOG"; then
+  echo "15 raw server-path form reached a remote command" >&2; fail=1
+fi
+grep -qF '/tmp/srv\;bin' "$MOCK_LOG" || { echo "15 escaped server-path form absent from remote commands" >&2; fail=1; }
+
+if [ "$fail" -ne 0 ]; then exit 1; fi
+echo "launcher harness: PASS"

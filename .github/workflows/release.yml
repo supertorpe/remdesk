@@ -1,0 +1,90 @@
+name: release
+
+# Tag a vX.Y.Z commit (or dispatch manually with a version) to build the
+# release tarball — launcher, VERSION, checksums, and both server binaries —
+# and publish it as a GitHub Release. install.sh and `remdesk update` resolve
+# releases/latest, so the release is published directly, not as a draft.
+#
+# Dispatch semantics: if the given version's tag does not exist yet, gh
+# creates it from the default branch — dispatch from a non-default branch
+# builds that branch's code while tagging the default branch. The tag-push
+# path has no such mismatch.
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release tag to build and publish, e.g. v1.2.3'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build release tarball
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and package
+        env:
+          VERSION_INPUT: ${{ inputs.version || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$VERSION_INPUT" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid version: $VERSION_INPUT (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+          version="${VERSION_INPUT#v}"
+          # make release builds the pinned Docker image, cross-compiles both
+          # architectures, and writes dist/remdesk-<version>.tar.gz.
+          make release VERSION="$version"
+          # Same layout contract install.sh and remdesk update rely on.
+          listing="$(tar -tzf "dist/remdesk-$version.tar.gz")"
+          for entry in \
+            install.sh \
+            "remdesk-$version/remdesk" \
+            "remdesk-$version/VERSION" \
+            "remdesk-$version/sha256sums.txt" \
+            "remdesk-$version/dist/remdesk-server-linux-amd64" \
+            "remdesk-$version/dist/remdesk-server-linux-arm64"
+          do
+            grep -qxF -- "$entry" <<<"$listing" \
+              || { echo "missing from tarball: $entry" >&2; exit 1; }
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-tarball
+          path: dist/remdesk-*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: publish release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-tarball
+          path: artifacts
+
+      - name: Create release and upload assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSION_INPUT: ${{ inputs.version || github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${VERSION_INPUT#v}"
+          gh release create "v$version" \
+            --title "remdesk v$version" \
+            --generate-notes \
+            artifacts/*.tar.gz
