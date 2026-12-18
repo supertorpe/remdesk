@@ -344,8 +344,10 @@ cmd=""
 esac
 
 # `url` is purely local (no target, no SSH): dispatch before the target-
-# required validation below.
-if [[ ${1:-} == url ]]; then
+# required validation below. Only when no verb was consumed above — a verb
+# followed by `url` (e.g. `stop url`, a host literally named url) must keep
+# its argument as the target, not re-dispatch as the url subcommand.
+if [[ -z $cmd && ${1:-} == url ]]; then
   shift
   cmd_url "$@"
   exit 0

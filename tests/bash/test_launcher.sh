@@ -910,5 +910,17 @@ printf 'target=other\nport=15081\nurl=http://127.0.0.1:15081/vnc.html?autoconnec
   && { echo "32d unknown target should fail" >&2; fail=1; }
 [[ ! -s $TMP/out32d ]] || { echo "32d url wrote stdout on failure" >&2; fail=1; }
 
+# 33. verb dispatch: a verb whose target is literally `url` (an SSH alias
+# named url passes the target regex) must run the verb path — the `url`
+# subcommand dispatch must not hijack the post-verb argument position.
+home_verb="$TMP/home-verb"
+mkdir -p "$home_verb/.local/state/remdesk/tunnels"
+printf 'target=url\nport=15080\nurl=http://127.0.0.1:15080/vnc.html?autoconnect=true\npid=%s\n' "$$" \
+  > "$home_verb/.local/state/remdesk/tunnels/abc123.$$"
+( cd "$TMP" && HOME="$home_verb" ./remdesk stop url ) >"$TMP/out33" 2>"$TMP/err33" \
+  || { echo "33 stop url failed: $(cat "$TMP/err33")" >&2; fail=1; }
+[[ $(cat "$TMP/out33") != *vnc.html* ]] \
+  || { echo "33 stop url printed a URL — verb hijacked by url dispatch: $(cat "$TMP/out33")" >&2; fail=1; }
+
 if [ "$fail" -ne 0 ]; then exit 1; fi
 echo "launcher harness: PASS"
