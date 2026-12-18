@@ -80,6 +80,10 @@ needed) `uploading remdesk-server to <target>`, `starting session...`,
 `session <ID> ready at <URL>`. On `--session` reconnects, the starting line
 becomes `reconnecting to session <ID>...`.
 
+The browser tab is titled `remdesk`, and the connection status reads
+`Connected (secure via SSH tunnel)` — the session's traffic rides the SSH
+tunnel.
+
 Session ids may be abbreviated to any unique prefix of 3 or more characters
 for `stop`, `status`, `logs`, `exec`, and `persist`; an ambiguous prefix
 errors with the candidates.
