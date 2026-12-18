@@ -706,5 +706,30 @@ for m in 'REMDSK_HOME=' 'REMDSK_ARCH=' 'REMDSK_VERSION=' 'REMDSK_SUM='; do
   grep -q -F "$m" "$MOCK_LOG" || { echo "27 batch marker missing: $m" >&2; fail=1; }
 done
 
+# 28. Launch phase lines: every phase marks itself on stderr, in order; the
+# reconnect path says reconnecting instead of starting.
+: > "$MOCK_LOG"
+( cd "$TMP" && ./remdesk user@host ) >"$TMP/out28" 2>"$TMP/err28" || { echo "28 run failed"; cat "$TMP/err28"; fail=1; }
+prev=0
+for p in 'connecting to user@host...' 'checking remote host...' \
+         'uploading remdesk-server to user@host' 'starting session...' \
+         'establishing SSH tunnel...' 'opening browser...' \
+         'session abc123 ready at'; do
+  idx="$(grep -n -m1 -F "remdesk: $p" "$TMP/err28" | cut -d: -f1)" || idx=""
+  [[ -n $idx ]] || { echo "28 phase missing: $p" >&2; fail=1; continue; }
+  (( idx > prev )) || { echo "28 phases out of order: $p" >&2; fail=1; }
+  prev=$idx
+done
+
+export MOCK_PERSIST=true
+: > "$MOCK_LOG"
+( cd "$TMP" && ./remdesk --session abc123 user@host ) >"$TMP/out28b" 2>"$TMP/err28b" || true
+unset MOCK_PERSIST
+grep -q 'remdesk: reconnecting to session abc123...' "$TMP/err28b" \
+  || { echo "28 reconnect phase missing" >&2; fail=1; }
+if grep -q 'remdesk: starting session...' "$TMP/err28b"; then
+  echo "28 reconnect claimed starting session" >&2; fail=1
+fi
+
 if [ "$fail" -ne 0 ]; then exit 1; fi
 echo "launcher harness: PASS"

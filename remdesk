@@ -278,6 +278,10 @@ update_check
 # expansion they already do. Marker lines keep the values parseable.
 is_launch=1
 case $cmd in list|status|stop|exec) is_launch=0 ;; esac
+if ((is_launch)); then
+  printf 'remdesk: connecting to %s...\n' "$target" >&2
+  printf 'remdesk: checking remote host...\n' >&2
+fi
 b1_cmd=""
 if [[ $server_path == '~' || $server_path == '~/'* ]]; then
   b1_cmd="printf 'REMDSK_HOME=%s\\n' \"\$HOME\""
@@ -368,6 +372,7 @@ if ((update)) || [[ -z $remote_ver ]] || [[ $remote_sum != "$local_sum" ]]; then
 fi
 
 if [[ -n $session_id ]]; then
+  printf 'remdesk: reconnecting to session %s...\n' "$session_id" >&2
   # The reconnect path never consults --workdir/--resolution: say so instead
   # of silently dropping them.
   if [[ -n $workdir || $resolution != 1600x900 ]]; then
@@ -393,6 +398,7 @@ if [[ -n $session_id ]]; then
     fi
   fi
 else
+  printf 'remdesk: starting session...\n' >&2
   args=("$server_path" start)
   [[ -n $workdir ]] && args+=(--workdir "$workdir")
   args+=(--resolution "$resolution")
@@ -417,6 +423,7 @@ if [[ -z $local_port ]]; then
   [[ -n $local_port ]] || die "could not find a free local port"
 fi
 
+printf 'remdesk: establishing SSH tunnel...\n' >&2
 tunnel_err="$(mktemp 2>/dev/null)" || tunnel_err=""
 ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
     -L "$local_port:127.0.0.1:$rport" "$target" 2>"${tunnel_err:-/dev/null}" \
@@ -438,12 +445,17 @@ trap cleanup EXIT
 trap 'on_signal' INT TERM HUP
 
 url="http://127.0.0.1:$local_port/vnc.html?autoconnect=true&resize=remote&path=websockify"
+opener=()
 if command -v xdg-open >/dev/null 2>&1; then
-  xdg-open "$url" >/dev/null 2>&1 &
+  opener=(xdg-open "$url")
 elif command -v gio >/dev/null 2>&1; then
-  gio open "$url" >/dev/null 2>&1 &
+  opener=(gio open "$url")
 elif command -v open >/dev/null 2>&1; then
-  open "$url" >/dev/null 2>&1 &
+  opener=(open "$url")
+fi
+if (( ${#opener[@]} > 0 )); then
+  printf 'remdesk: opening browser...\n' >&2
+  "${opener[@]}" >/dev/null 2>&1 &
 else
   printf 'remdesk: open this URL in your browser:\n%s\n' "$url" >&2
 fi
