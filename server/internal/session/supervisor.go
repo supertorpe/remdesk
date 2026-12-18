@@ -346,7 +346,11 @@ func ensureWMConfig(s *state.Session, paths runtime.Paths) (string, error) {
 	// an always-visible bottom tray (a "Menu" button popping this root
 	// menu, plus a task list), and the root menu on right-click too
 	// (onroot="13"). PlaceMaximizedClient subtracts tray bounds, so the
-	// maximized terminal yields the tray strip.
+	// maximized terminal yields the tray strip. JWM 2.4.6 parses
+	// <Background> only inside <Desktops> (parse.c's top-level switch has
+	// no TOK_BACKGROUND case — a root-level tag is warned about and
+	// dropped) and reads the task-bar width cap from <TaskList maxwidth>;
+	// <TrayStyle>/<TaskListStyle> do not exist in this JWM.
 	term := shellQuote(s.InitialApp)
 	maximize := ""
 	if len(s.InitialApp) > 0 && s.InitialApp[0] == paths.St {
@@ -361,7 +365,9 @@ func ensureWMConfig(s *state.Session, paths runtime.Paths) (string, error) {
 `
 	}
 	body := fmt.Sprintf(`<JWM>
-  <Background type="solid">%s</Background>
+  <Desktops>
+    <Background type="solid">%s</Background>
+  </Desktops>
   <RootMenu onroot="13" height="24">
     <Program label="Terminal">%s</Program>
     <Restart label="Restart JWM"/>
@@ -369,10 +375,8 @@ func ensureWMConfig(s *state.Session, paths runtime.Paths) (string, error) {
   </RootMenu>
 %s  <Tray x="0" y="-1" autohide="off" height="24">
     <TrayButton label="Menu">root:1</TrayButton>
-    <TaskList/>
+    <TaskList maxwidth="200"/>
   </Tray>
-  <TrayStyle parent="*" justify="center"/>
-  <TaskListStyle maxwidth="200"/>
 </JWM>
 `, wmBackground, term, maximize)
 	path := state.ConfigPath(s.ID)

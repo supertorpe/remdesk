@@ -518,7 +518,10 @@ func TestWMConfigRendersInitialApp(t *testing.T) {
 	// #6: minute one is self-explanatory — a calm solid background, an
 	// always-visible bottom tray whose "Menu" button pops the root menu,
 	// and the root menu also on right-click (onroot="13"). Structure only;
-	// styling values are tunable.
+	// styling values are tunable. JWM 2.4.6 parses <Background> only under
+	// <Desktops> (parse.c's top-level switch has no TOK_BACKGROUND case —
+	// a root-level tag is an invalid tag that is warned about and dropped),
+	// and the task-bar width cap lives on <TaskList>, not on the style tags.
 	t.Run("desktop chrome renders background tray and right-click root menu", func(t *testing.T) {
 		t.Setenv("HOME", t.TempDir())
 		s := &state.Session{ID: "wm-chrome", InitialApp: []string{stPath, "-f", "fixed"}}
@@ -531,20 +534,28 @@ func TestWMConfigRendersInitialApp(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, want := range []string{
+			`<Desktops>`,
 			`<Background type="solid">`,
 			`onroot="13"`,
 			`<Tray`,
 			`autohide="off"`,
 			`<TrayButton label="Menu">root:1</TrayButton>`,
-			`<TaskList`,
+			`<TaskList maxwidth="200"/>`,
 		} {
 			if !strings.Contains(string(body), want) {
 				t.Fatalf("JWM config does not render desktop chrome %q:\n%s", want, body)
 			}
 		}
-		// The solid background must carry a hex color.
-		if !regexp.MustCompile(`<Background type="solid">#[0-9a-fA-F]{6}</Background>`).MatchString(string(body)) {
-			t.Fatalf("JWM background is not a solid hex color:\n%s", body)
+		// The solid background must carry a hex color, inside the Desktops
+		// wrapper JWM 2.4.6 actually parses.
+		if !regexp.MustCompile(`<Desktops>\s*<Background type="solid">#[0-9a-fA-F]{6}</Background>\s*</Desktops>`).MatchString(string(body)) {
+			t.Fatalf("JWM background is not a solid hex color inside <Desktops>:\n%s", body)
+		}
+		// Tags/attributes JWM 2.4.6 never reads must not be emitted.
+		for _, unwanted := range []string{`<TrayStyle`, `<TaskListStyle`, `parent=`, `justify=`} {
+			if strings.Contains(string(body), unwanted) {
+				t.Fatalf("JWM config carries inert tag/attribute %q:\n%s", unwanted, body)
+			}
 		}
 	})
 }
