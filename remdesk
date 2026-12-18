@@ -127,7 +127,9 @@ update_cache_get() { # echoes the cached tag when fresh, nothing otherwise
   ts="$(sed -n 's/^ts=//p' "$UPDATE_CACHE_FILE" | tail -n1)"
   now="$(date +%s 2>/dev/null)" || now=""
   [[ -n $tag && $ts =~ ^[0-9]+$ && -n $now ]] || return 0
-  (( now - ts < UPDATE_CHECK_TTL )) || return 0
+  # A future ts (hand-edited file, clock skew) is not fresh: without this,
+  # now - ts goes negative and the entry would pin the check indefinitely.
+  (( ts <= now && now - ts < UPDATE_CHECK_TTL )) || return 0
   printf '%s\n' "$tag"
 }
 

@@ -316,6 +316,14 @@ sed -i 's/^ts=.*/ts=1/' "$TMP/update-check-cache" || true
 ( cd "$TMP/inst2" && ./remdesk user@host ) >"$TMP/out7h3" 2>&1 || { echo "7h3 run failed"; cat "$TMP/out7h3"; fail=1; }
 grep -q 'releases/latest' "$MOCK_LOG" || { echo "7h3 expired cache did not refetch" >&2; fail=1; }
 
+# 7h5. a future/clock-skewed ts must not pin the check: treat it as expired
+# and refetch (otherwise a hand-edited or skewed cache suppresses the hint
+# until manually deleted).
+sed -i 's/^ts=.*/ts=99999999999/' "$TMP/update-check-cache" || true
+: > "$MOCK_LOG"
+( cd "$TMP/inst2" && ./remdesk user@host ) >"$TMP/out7h5" 2>&1 || { echo "7h5 run failed"; cat "$TMP/out7h5"; fail=1; }
+grep -q 'releases/latest' "$MOCK_LOG" || { echo "7h5 future ts did not refetch" >&2; fail=1; }
+
 echo 'AUTOUPDATE=no' > "$REMDSK_CONFIG"
 rm -f "$TMP/update-check-cache"
 : > "$MOCK_LOG"
