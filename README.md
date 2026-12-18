@@ -69,9 +69,11 @@ retries on every run. `REMDSK_UPDATE_CHECK=0` skips the check entirely;
     ./remdesk status user@host
     ./remdesk stop user@host --session <ID>
     ./remdesk exec user@host --session <ID> -- xterm -e bash
+    ./remdesk url user@host
+    ./remdesk --view-only user@host
 
 Options: `--workdir`, `--resolution`, `--local-port`, `--keep`, `--session`,
-`--server-path`, `--update`, `--help`, `--version`.
+`--server-path`, `--update`, `--view-only`, `--help`, `--version`.
 
 While a session starts, remdesk prints one line per phase to stderr —
 `connecting to <target>...`, `checking remote host...`, (when an upload is
@@ -83,6 +85,22 @@ becomes `reconnecting to session <ID>...`.
 The browser tab is titled `remdesk`, and the connection status reads
 `Connected (secure via SSH tunnel)` — the session's traffic rides the SSH
 tunnel.
+
+The session desktop has a calm dark background and a slim bottom tray: the
+`Menu` button (or a right-click on the desktop) opens the session menu —
+terminal, restart, exit — and the task list shows the open windows. The
+terminal keeps the last 2000 lines of output as scrollback: scroll with the
+wheel or `Shift+PageUp`/`Shift+PageDown`. Full-screen apps (`less`, `vim`)
+own the screen — scrollback is inactive there — and text scrolled out of
+view is not selectable.
+
+`remdesk url [user@]host [--session ID] [--open]` reprints the URL of a live
+session from a local tunnel record — no SSH, no side effects; with no filter
+it prints the newest live session's URL. The URL is loopback-only
+(`http://127.0.0.1:...`): a viewer on another machine needs its own SSH
+tunnel to the host. `--view-only` stops the browser from sending keyboard
+and mouse input to the session — a demo convenience, not a security
+boundary.
 
 Session ids may be abbreviated to any unique prefix of 3 or more characters
 for `stop`, `status`, `logs`, `exec`, and `persist`; an ambiguous prefix
