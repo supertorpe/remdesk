@@ -290,8 +290,9 @@ case "$cmd" in
   list) remote_cmd "$server_path" list ${list_flag:+"$list_flag"}; exit 0 ;;
   status) remote_cmd "$server_path" status ${session_id:+"$session_id"}; exit 0 ;;
   stop)
-    [[ -n $session_id ]] || die "stop needs --session ID"
-    remote_cmd "$server_path" stop "$session_id"
+    # No --session: the server stops the sole live session, lists and
+    # refuses when there are several, and errors when there are none.
+    remote_cmd "$server_path" stop ${session_id:+"$session_id"}
     exit 0
     ;;
   exec)

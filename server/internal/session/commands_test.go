@@ -2,8 +2,10 @@ package session
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -157,6 +159,73 @@ func captureStdout(t *testing.T, fn func() error) string {
 		t.Fatal(err)
 	}
 	return string(out)
+}
+
+// startFakeControlSocket listens on the session's control path and answers
+// every request with ok=true, standing in for a live supervisor.
+func startFakeControlSocket(t *testing.T, id string) {
+	t.Helper()
+	l, err := net.Listen("unix", state.SocketPath(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				var req Request
+				_ = json.NewDecoder(c).Decode(&req)
+				_ = json.NewEncoder(c).Encode(Response{OK: true})
+			}(c)
+		}
+	}()
+	t.Cleanup(func() { _ = l.Close() })
+}
+
+func TestStopWithoutIDStopsSoleLiveSession(t *testing.T) {
+	t.Setenv("REMDSK_STATE_DIR", t.TempDir())
+	listFixture(t, "aaaaaaa111111111")
+	startFakeControlSocket(t, "aaaaaaa111111111")
+	out := captureStdout(t, func() error { return Stop("") })
+	if !strings.Contains(out, "stopped aaaaaaa111111111") {
+		t.Fatalf("Stop(\"\") output = %q, want a stopped <id> line", out)
+	}
+}
+
+func TestStopWithoutIDRefusesAmbiguous(t *testing.T) {
+	t.Setenv("REMDSK_STATE_DIR", t.TempDir())
+	listFixture(t, "aaaaaaa111111111")
+	listFixture(t, "aaaaaaa222222222")
+	oldOut := os.Stdout
+	_, w, _ := os.Pipe()
+	os.Stdout = w
+	err := Stop("")
+	os.Stdout = oldOut
+	_ = w.Close()
+	if err == nil {
+		t.Fatal(`Stop("") with two live sessions returned nil`)
+	}
+	for _, id := range []string{"aaaaaaa111111111", "aaaaaaa222222222"} {
+		if !strings.Contains(err.Error(), id) {
+			t.Fatalf(`Stop("") ambiguity error %q lacks %q`, err, id)
+		}
+	}
+}
+
+func TestStopWithoutIDNoneLive(t *testing.T) {
+	t.Setenv("REMDSK_STATE_DIR", t.TempDir())
+	// A stale session (dead PID identity, no socket) is not live.
+	if err := state.Save(&state.Session{ID: "deadbeef00000002", SupervisorPID: 99999999, SupervisorStart: "dead"}); err != nil {
+		t.Fatal(err)
+	}
+	err := Stop("")
+	if err == nil || !strings.Contains(err.Error(), "no live sessions") {
+		t.Fatalf(`Stop("") with no live sessions = %v, want "no live sessions"`, err)
+	}
 }
 
 // listFixture saves a session that survives PruneStale: IsStale dials the

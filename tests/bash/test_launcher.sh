@@ -662,5 +662,19 @@ out=$( cd "$TMP" && ./remdesk status --full user@host 2>&1 ) || rc=$?
 if (( rc == 0 )); then echo "24 status --full exited 0" >&2; fail=1; fi
 grep -q 'applies only to' <<<"$out" || { echo "24 out-of-place flag refusal (got: $out)" >&2; fail=1; }
 
+# 25. one-command stop: with no --session the launcher no longer refuses
+# locally; it forwards a bare `stop` and lets the server decide (sole live
+# session stops, several list, none errors). With --session the old path is
+# unchanged.
+: > "$MOCK_LOG"
+( cd "$TMP" && ./remdesk stop user@host ) >/dev/null 2>&1 \
+  || { echo "25 bare stop failed" >&2; fail=1; }
+grep -qE 'remdesk-server stop( |$)' "$MOCK_LOG" \
+  || { echo "25 bare stop not forwarded (got: $(cat "$MOCK_LOG"))" >&2; fail=1; }
+: > "$MOCK_LOG"
+( cd "$TMP" && ./remdesk stop --session abc123 user@host ) >/dev/null 2>&1 \
+  || { echo "25 stop --session failed" >&2; fail=1; }
+grep -qF 'stop abc123' "$MOCK_LOG" || { echo "25 stop --session not forwarded (got: $(cat "$MOCK_LOG"))" >&2; fail=1; }
+
 if [ "$fail" -ne 0 ]; then exit 1; fi
 echo "launcher harness: PASS"

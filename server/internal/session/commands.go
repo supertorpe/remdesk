@@ -175,6 +175,9 @@ func resolveID(id string) (string, error) {
 }
 
 func Stop(id string) error {
+	if id == "" {
+		return stopSoleLive()
+	}
 	id, err := resolveID(id)
 	if err != nil {
 		return err
@@ -191,6 +194,38 @@ func Stop(id string) error {
 		return state.Remove(id)
 	}
 	return err
+}
+
+// stopSoleLive implements `stop` with no id: exactly one live session is
+// stopped and named; several are listed (full ids) and refused; none is an
+// error. Staleness is judged by the same IsStale rule as list.
+func stopSoleLive() error {
+	sessions, err := state.List()
+	if err != nil {
+		return err
+	}
+	var live []*state.Session
+	for _, s := range sessions {
+		if !state.IsStale(s) {
+			live = append(live, s)
+		}
+	}
+	switch len(live) {
+	case 0:
+		return fmt.Errorf("no live sessions")
+	case 1:
+		if err := Stop(live[0].ID); err != nil {
+			return err
+		}
+		fmt.Printf("stopped %s\n", live[0].ID)
+		return nil
+	}
+	ids := make([]string, 0, len(live))
+	for _, s := range live {
+		fmt.Printf("%s %s\n", s.ID, strings.Join(s.InitialApp, " "))
+		ids = append(ids, s.ID)
+	}
+	return fmt.Errorf("multiple live sessions (%s): stop one with --session ID", strings.Join(ids, ", "))
 }
 
 // humanAge formats an elapsed duration the way a person reads it: 45s, 3m,
