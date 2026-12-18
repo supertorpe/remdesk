@@ -149,6 +149,7 @@ ci: image | $(GOMOD_CACHE) $(GOBUILD_CACHE)
 	$(MAKE) test
 	$(MAKE) build
 	bash -n remdesk
+	git apply --check --directory=third_party/st third_party/st-scrollback.patch
 	./remdesk --version
 	./remdesk --help >/dev/null
 	tests/bash/test_launcher.sh

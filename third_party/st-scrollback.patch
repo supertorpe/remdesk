@@ -1,0 +1,261 @@
+diff --git a/config.def.h b/config.def.h
+index fd2bd87..ac163c3 100644
+--- a/config.def.h
++++ b/config.def.h
+@@ -8,6 +8,13 @@
+ static char *font = "Liberation Mono:pixelsize=12:antialias=true:autohint=true";
+ static int borderpx = 2;
+ 
++/*
++ * Scrollback history (recorded patch #7): lines kept above the visible
++ * grid, navigated with the wheel and Shift+PageUp/Shift+PageDown on the
++ * normal screen. 0 disables history.
++ */
++int histsize = 2000;
++
+ /*
+  * What program is execed by st depends of these precedence rules:
+  * 1: program passed with -e
+@@ -178,9 +185,9 @@ static MouseShortcut mshortcuts[] = {
+ 	/* mask                 button   function        argument       release */
+ 	{ XK_ANY_MOD,           Button2, selpaste,       {.i = 0},      1 },
+ 	{ ShiftMask,            Button4, ttysend,        {.s = "\033[5;2~"} },
+-	{ XK_ANY_MOD,           Button4, ttysend,        {.s = "\031"} },
++	{ XK_ANY_MOD,           Button4, histScroll,     {.i = +3} },
+ 	{ ShiftMask,            Button5, ttysend,        {.s = "\033[6;2~"} },
+-	{ XK_ANY_MOD,           Button5, ttysend,        {.s = "\005"} },
++	{ XK_ANY_MOD,           Button5, histScroll,     {.i = -3} },
+ };
+ 
+ /* Internal keyboard shortcuts. */
+@@ -195,6 +202,8 @@ static Shortcut shortcuts[] = {
+ 	{ XK_ANY_MOD,           XK_Print,       printsel,       {.i =  0} },
+ 	{ TERMMOD,              XK_Prior,       zoom,           {.f = +1} },
+ 	{ TERMMOD,              XK_Next,        zoom,           {.f = -1} },
++	{ ShiftMask,            XK_Prior,       histPageUp,     {.i =  0} },
++	{ ShiftMask,            XK_Next,        histPageDown,   {.i =  0} },
+ 	{ TERMMOD,              XK_Home,        zoomreset,      {.f =  0} },
+ 	{ TERMMOD,              XK_C,           clipcopy,       {.i =  0} },
+ 	{ TERMMOD,              XK_V,           clippaste,      {.i =  0} },
+diff --git a/st.c b/st.c
+index c289072..e7997db 100644
+--- a/st.c
++++ b/st.c
+@@ -130,6 +130,20 @@ typedef struct {
+ 	Rune lastc;   /* last printed char outside of sequence, 0 if control */
+ } Term;
+ 
++/* Scrollback history (recorded patch #7): a ring of deep-copied lines
++ * scrolled out of the visible grid, plus each line's capture-time width
++ * (the grid rows are reallocated on resize; stored lines keep theirs).
++ * histView is how many lines the user scrolled back from the live view
++ * (0 = live). All guarded by hist != NULL, which is only set when
++ * histsize > 0. */
++static Line *hist;
++static int *histw;
++static int histLen;
++static int histTop;
++static int histView;
++static Glyph *histbuf;   /* scratch row for the history view */
++static int histbufcol;
++
+ /* CSI Escape sequence structs */
+ /* ESC '[' [[ [<priv>] <arg> [;]] <mode> [<mode>]] */
+ typedef struct {
+@@ -172,6 +186,8 @@ static void tprinter(char *, size_t);
+ static void tdumpsel(void);
+ static void tdumpline(int);
+ static void tdump(void);
++static void histpush(Line, int);
++static void histdraw(void);
+ static void tclearregion(int, int, int, int);
+ static void tcursor(int);
+ static void tdeletechar(int);
+@@ -1047,6 +1063,11 @@ void
+ tnew(int col, int row)
+ {
+ 	term = (Term){ .c = { .attr = { .fg = defaultfg, .bg = defaultbg } } };
++	if (histsize > 0) {
++		hist = xmalloc(histsize * sizeof(Line));
++		histw = xmalloc(histsize * sizeof(int));
++		memset(hist, 0, histsize * sizeof(Line));
++	}
+ 	tresize(col, row);
+ 	treset();
+ }
+@@ -1090,6 +1111,23 @@ tscrollup(int orig, int n)
+ 
+ 	LIMIT(n, 0, term.bot-orig+1);
+ 
++	/* Scrollback (#7): deep-copy the lines this scroll pushes out of the
++	 * visible grid — before tclearregion blanks them. The alt screen
++	 * (less, vim, …) has its own grid and apps with mouse reporting own
++	 * the wheel, so history stays inactive there. */
++	if (hist != NULL && !IS_SET(MODE_ALTSCREEN) && !IS_SET(MODE_MOUSE)) {
++		for (i = orig; i < orig + n; i++)
++			histpush(term.line[i], term.col);
++		if (histView > 0) {
++			/* keep a scrolled-back view anchored to its content:
++			 * the window's stream position is histLen - histView,
++			 * so growing histLen must grow histView with it */
++			histView += n;
++			if (histView > histLen)
++				histView = histLen;
++		}
++	}
++
+ 	tclearregion(0, orig, term.col-1, orig+n-1);
+ 	tsetdirt(orig+n, term.bot);
+ 
+@@ -2678,6 +2716,112 @@ drawregion(int x1, int y1, int x2, int y2)
+ 	}
+ }
+ 
++/* Scrollback history (#7): push one line into the ring, deep-copied at
++ * its capture-time width. Overwritten slots (ring wrap) are freed. */
++static void
++histpush(Line line, int w)
++{
++	Line cp = xmalloc(w * sizeof(Glyph));
++
++	memcpy(cp, line, w * sizeof(Glyph));
++	if (hist[histTop])
++		free(hist[histTop]);
++	hist[histTop] = cp;
++	histw[histTop] = w;
++	histTop = (histTop + 1) % histsize;
++	if (histLen < histsize)
++		histLen++;
++}
++
++/* Scroll the history view: positive n scrolls back into history,
++ * negative n returns toward the live view. On the alt screen history
++ * scroll is inactive and the wheel's legacy behavior is preserved: the
++ * \031/\005 control bytes plain wheel used to send (less & friends
++ * scroll with them). With empty history, wheel-up is a no-op. */
++void
++histScroll(const Arg *arg)
++{
++	int n = arg->i;
++
++	if (hist == NULL)
++		return;
++	if (IS_SET(MODE_ALTSCREEN)) {
++		ttywrite(n > 0 ? "\031" : "\005", 1, 1);
++		return;
++	}
++	if (histLen == 0 || n == 0)
++		return;
++	n = histView + n;
++	if (n < 0)
++		n = 0;
++	if (n > histLen)
++		n = histLen;
++	if (n == histView)
++		return;
++	histView = n;
++	selclear();
++	redraw();
++}
++
++void
++histPageUp(const Arg *dummy)
++{
++	Arg a = { .i = term.row };
++	histScroll(&a);
++}
++
++void
++histPageDown(const Arg *dummy)
++{
++	Arg a = { .i = -term.row };
++	histScroll(&a);
++}
++
++/* Render the scrolled-back history window over the full grid. The view
++ * is a window over the content stream — stored history (oldest first),
++ * followed by the live grid: visible row y shows stream position
++ * histLen - histView + y. Positions before the oldest stored line render
++ * blank; stored lines keep their capture-time width, clamped and
++ * zero-padded to the current one. The live cursor is off-view, so no
++ * cursor is drawn. */
++static void
++histdraw(void)
++{
++	int y, pos, slot, w, x;
++	Glyph blank;
++
++	if (histbufcol < term.col) {
++		histbuf = xrealloc(histbuf, term.col * sizeof(Glyph));
++		histbufcol = term.col;
++	}
++	blank.u = ' ';
++	blank.mode = 0;
++	blank.fg = defaultfg;
++	blank.bg = defaultbg;
++
++	for (y = 0; y < term.row; y++) {
++		pos = histLen - histView + y;
++		if (pos < 0) {
++			for (x = 0; x < term.col; x++)
++				histbuf[x] = blank;
++		} else if (pos < histLen) {
++			slot = (histTop - histLen + pos + histsize) % histsize;
++			w = histw[slot];
++			if (w > term.col)
++				w = term.col;
++			memcpy(histbuf, hist[slot], w * sizeof(Glyph));
++			for (x = w; x < term.col; x++)
++				histbuf[x] = blank;
++		} else {
++			/* live grid row (pos - histLen is always in range:
++			 * histView >= 1 here bounds pos below histLen+term.row) */
++			memcpy(histbuf, term.line[pos - histLen],
++				term.col * sizeof(Glyph));
++		}
++		xdrawline(histbuf, 0, y, term.col);
++	}
++}
++
+ void
+ draw(void)
+ {
+@@ -2686,6 +2830,14 @@ draw(void)
+ 	if (!xstartdraw())
+ 		return;
+ 
++	/* Scrollback (#7): while scrolled back on the normal screen, render
++	 * the history window instead of the live grid. */
++	if (histView > 0 && !IS_SET(MODE_ALTSCREEN)) {
++		histdraw();
++		xfinishdraw();
++		return;
++	}
++
+ 	/* adjust cursor position */
+ 	LIMIT(term.ocx, 0, term.col-1);
+ 	LIMIT(term.ocy, 0, term.row-1);
+diff --git a/st.h b/st.h
+index fd3b0d8..00b0745 100644
+--- a/st.h
++++ b/st.h
+@@ -81,6 +81,11 @@ void die(const char *, ...);
+ void redraw(void);
+ void draw(void);
+ 
++/* scrollback history (recorded patch #7) */
++void histScroll(const Arg *);
++void histPageUp(const Arg *);
++void histPageDown(const Arg *);
++
+ void printscreen(const Arg *);
+ void printsel(const Arg *);
+ void sendbreak(const Arg *);
+@@ -112,6 +117,7 @@ void *xrealloc(void *, size_t);
+ char *xstrdup(const char *);
+ 
+ /* config.h globals */
++extern int histsize;
+ extern char *utmp;
+ extern char *scroll;
+ extern char *stty_args;
