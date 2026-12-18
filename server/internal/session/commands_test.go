@@ -88,6 +88,83 @@ func TestListPrunesStaleSessions(t *testing.T) {
 	}
 }
 
+func TestResolveID(t *testing.T) {
+	t.Setenv("REMDSK_STATE_DIR", t.TempDir())
+	mk := func(id string) {
+		if err := state.Save(&state.Session{ID: id, HTTPPort: 6080}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("aaaaaaaaaaaaaaaa")
+	mk("aaaaaaaabbbbbbbb")
+	mk("cccccccccccccccc")
+	tests := []struct {
+		name   string
+		in     string
+		want   string
+		errHas []string
+	}{
+		{name: "exact id passes through", in: "cccccccccccccccc", want: "cccccccccccccccc"},
+		{name: "unique prefix resolves", in: "cccc", want: "cccccccccccccccc"},
+		{name: "empty id passes through", in: "", want: ""},
+		{
+			name:   "ambiguous prefix lists candidates",
+			in:     "aaaa",
+			errHas: []string{"ambiguous", "aaaaaaaaaaaaaaaa", "aaaaaaaabbbbbbbb"},
+		},
+		{name: "unknown prefix errors", in: "zzzz", errHas: []string{"no session matching"}},
+		{
+			name:   "prefix shorter than the minimum never prefix-matches",
+			in:     "cc",
+			errHas: []string{"no session matching"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveID(tc.in)
+			if len(tc.errHas) > 0 {
+				if err == nil {
+					t.Fatalf("resolveID(%q) = %q, want error", tc.in, got)
+				}
+				for _, sub := range tc.errHas {
+					if !strings.Contains(err.Error(), sub) {
+						t.Fatalf("resolveID(%q) error %q lacks %q", tc.in, err, sub)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveID(%q): %v", tc.in, err)
+			}
+			if got != tc.want {
+				t.Fatalf("resolveID(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// The resolver reads session metadata, not live sockets: Status must resolve
+// a stale session by prefix so it can report its staleness instead of failing.
+func TestStatusResolvesStaleIDByPrefix(t *testing.T) {
+	t.Setenv("REMDSK_STATE_DIR", t.TempDir())
+	s := &state.Session{ID: "deadbeef00000001", HTTPPort: 6080, SupervisorPID: 99999999, SupervisorStart: "dead"}
+	if err := state.Save(s); err != nil {
+		t.Fatal(err)
+	}
+	oldOut := os.Stdout
+	r, w, _ := os.Pipe()
+	os.Stdout = w
+	defer func() { os.Stdout = oldOut }()
+	if err := Status("dead"); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	out, _ := io.ReadAll(r)
+	if !strings.Contains(string(out), "deadbeef00000001") || !strings.Contains(string(out), "stale=true") {
+		t.Fatalf("Status(prefix of stale session) = %q", out)
+	}
+}
+
 func TestStatusLineFormat(t *testing.T) {
 	t.Setenv("REMDSK_STATE_DIR", t.TempDir())
 	s := &state.Session{ID: "abcd", HTTPPort: 6080, Persist: true}

@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"time"
 
 	"remdesk/server/internal/config"
@@ -130,7 +131,54 @@ func waitSupervisor(id string, budget time.Duration) (int, error) {
 	return 0, fmt.Errorf("timed out waiting for session supervisor after %s (log: %s)", budget, state.LogPath(id))
 }
 
+// minPrefixLen is the shortest session-id prefix that prefix-matches. Below
+// it, an input is treated as an exact id (never a wildcard), so short names
+// cannot accidentally sweep multiple sessions.
+const minPrefixLen = 3
+
+// resolveID maps a user-supplied session identifier to a full session id. An
+// exact match against session metadata always wins; otherwise a prefix of at
+// least minPrefixLen characters must match exactly one session — ambiguity
+// lists the candidates. The empty id passes through for the caller to handle
+// (stop with no id picks the only live session). Metadata, not live sockets,
+// is the matching source: a stale session must still resolve so commands can
+// report its state.
+func resolveID(id string) (string, error) {
+	if id == "" {
+		return "", nil
+	}
+	sessions, err := state.List()
+	if err != nil {
+		return "", err
+	}
+	for _, s := range sessions {
+		if s.ID == id {
+			return id, nil
+		}
+	}
+	if len(id) < minPrefixLen {
+		return "", fmt.Errorf("no session matching %q", id)
+	}
+	var matches []string
+	for _, s := range sessions {
+		if strings.HasPrefix(s.ID, id) {
+			matches = append(matches, s.ID)
+		}
+	}
+	switch len(matches) {
+	case 0:
+		return "", fmt.Errorf("no session matching %q", id)
+	case 1:
+		return matches[0], nil
+	}
+	return "", fmt.Errorf("ambiguous session prefix %q: matches %s", id, strings.Join(matches, ", "))
+}
+
 func Stop(id string) error {
+	id, err := resolveID(id)
+	if err != nil {
+		return err
+	}
 	resp, err := Call(id, Request{Command: "stop"})
 	if err == nil {
 		if !resp.OK {
@@ -169,6 +217,10 @@ func List() error {
 // stale; the fallback (socket dead or unanswered) reports the session's real
 // staleness via state.IsStale rather than assuming it.
 func Status(id string) error {
+	id, err := resolveID(id)
+	if err != nil {
+		return err
+	}
 	resp, err := Call(id, Request{Command: "status"})
 	if err == nil && resp.OK && resp.Session != nil {
 		s := resp.Session
@@ -184,6 +236,10 @@ func Status(id string) error {
 }
 
 func Exec(id string, argv []string) error {
+	id, err := resolveID(id)
+	if err != nil {
+		return err
+	}
 	if err := config.RequireApp(argv); err != nil {
 		return err
 	}
@@ -200,6 +256,18 @@ func Exec(id string, argv []string) error {
 // Logs prints the session log. With follow=true it keeps polling for growth
 // until SIGINT (remdesk-server logs -f ID).
 func Logs(id string, follow bool) error {
+	resolved, err := resolveID(id)
+	if err != nil {
+		// Logs outlive their metadata: pruning removes session files but
+		// keeps logs for diagnosis, so an id unknown to the metadata still
+		// resolves when its log file exists. Anything else (ambiguous
+		// prefix, unknown id with no log) keeps the resolver's error.
+		if _, statErr := os.Stat(state.LogPath(id)); statErr != nil {
+			return err
+		}
+		resolved = id
+	}
+	id = resolved
 	path := state.LogPath(id)
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -264,6 +332,10 @@ func followLog(w io.Writer, path string, poll time.Duration, startOffset int64, 
 }
 
 func Persist(id string) error {
+	id, err := resolveID(id)
+	if err != nil {
+		return err
+	}
 	resp, err := Call(id, Request{Command: "persist"})
 	if err != nil {
 		return err
