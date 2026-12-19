@@ -578,3 +578,26 @@ func TestXSocketDirDefaultsFromState(t *testing.T) {
 		t.Fatalf("xSocketDir = %q, want the state.X11SocketDir value %q", xSocketDir, state.X11SocketDir)
 	}
 }
+
+// Xvnc has no GPU/DRI3 path: Mesa EGL only probes DRI3, warns, and falls
+// back to software rendering. The session env must force the software
+// rasterizer so every GUI app skips the probe and its libEGL warnings; a
+// stray inherited LIBGL_ALWAYS_SOFTWARE must be replaced, not duplicated.
+// RED before the fix: baseEnv emits no LIBGL_ALWAYS_SOFTWARE entry.
+func TestBaseEnvForcesSoftwareGL(t *testing.T) {
+	t.Setenv("LIBGL_ALWAYS_SOFTWARE", "0")
+	env := baseEnv(runtime.Paths{BinPath: "/fake/bin"}, 101)
+	count := 0
+	for _, e := range env {
+		if !strings.HasPrefix(e, "LIBGL_ALWAYS_SOFTWARE=") {
+			continue
+		}
+		count++
+		if e != "LIBGL_ALWAYS_SOFTWARE=1" {
+			t.Fatalf("LIBGL_ALWAYS_SOFTWARE entry %q: an inherited value must not survive", e)
+		}
+	}
+	if count != 1 {
+		t.Fatalf("LIBGL_ALWAYS_SOFTWARE appears %d times, want exactly 1: %v", count, env)
+	}
+}

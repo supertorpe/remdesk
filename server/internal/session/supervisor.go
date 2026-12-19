@@ -284,7 +284,7 @@ func (r *supervisor) recordChild(m *proc.Managed) error {
 
 func baseEnv(paths runtime.Paths, display int) []string {
 	env := os.Environ()
-	out := make([]string, 0, len(env)+2)
+	out := make([]string, 0, len(env)+3)
 	pathKey := "PATH=" + paths.BinPath
 	for _, e := range env {
 		if strings.HasPrefix(e, "PATH=") {
@@ -294,10 +294,17 @@ func baseEnv(paths runtime.Paths, display int) []string {
 		if strings.HasPrefix(e, "DISPLAY=") {
 			continue
 		}
+		if strings.HasPrefix(e, "LIBGL_ALWAYS_SOFTWARE=") {
+			continue // replaced below: the session env always forces software GL
+		}
 		out = append(out, e)
 	}
 	out = append(out, pathKey)
 	out = append(out, fmt.Sprintf("DISPLAY=:%d", display))
+	// Xvnc has no GPU/DRI3 path: Mesa EGL only probes DRI3, warns, and falls
+	// back to software rendering. Forcing the software rasterizer keeps that
+	// probe — and the libEGL warnings it prints — out of every GUI app.
+	out = append(out, "LIBGL_ALWAYS_SOFTWARE=1")
 	return out
 }
 
